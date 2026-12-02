@@ -12,12 +12,16 @@ hashes, positions and counts (`prefixwise.details`), the usage is the provider's
 Request parameters that affect the prompt are carried as digests of their values (`param_fingerprint`),
 and so is `prompt_cache_key`: only equality is ever asked of them. `TurnRecord.to_dict()` /
 `from_dict()` are its wire form; `RECORD_VERSION` changes when a field's meaning does, and a
-collector refuses a version it does not know rather than guess.
+collector refuses a version it does not know rather than guess. A collector also refuses a field it
+does not know, so a new field is left out when it holds its default (an older collector then still
+reads the record), and a block's unspaced hash, which every block carries, travels inside a field an
+older collector already reads (UNSPACED_TAG).
 """
 
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 from dataclasses import asdict, dataclass, field, fields
 
@@ -26,9 +30,20 @@ from .fingerprint import BlockFingerprint
 
 RECORD_VERSION = 1
 
+# A block's unspaced hash (after 0.13.0) travels in the block's `volatile` list as one more string,
+# UNSPACED_TAG + the 64-character digest, not as a key of its own. A collector up to 0.13.0 refuses a
+# block with a key it does not know (the whole record is rejected and lost), and every block carries
+# this hash; but it reads `volatile` as a list of strings and only ever looks for the kinds it knows
+# in it, so it accepts the record and ignores the entry. A volatile kind is a plain word, never
+# containing ':', so the tag cannot be taken for one. from_dict takes the entry back out.
+UNSPACED_TAG = "unspaced:"
+
 # Prompt-affecting request parameters the classifier compares (RequestSnapshot.params). A change
 # in one of these re-renders the prompt without changing any block.
 PARAM_KEYS = ("tool_choice", "thinking", "reasoning", "output_format",
+              # Anthropic's current home of the effort level and the structured-output format
+              # (output_format is the older field), and its context-editing settings
+              "output_config", "context_management",
               # Chat Completions structured outputs: the schema is rendered into the prompt
               "response_format",
               # SGLang leaves extra_key out of its KV-event hashes, so a change must be seen here
@@ -51,12 +66,15 @@ PARAM_KEYS = ("tool_choice", "thinking", "reasoning", "output_format",
               "documents", "continue_final_message")
 
 
-def param_fingerprint(value) -> str:
+def param_fingerprint(value, key: bytes | None = None) -> str:
     """A request parameter's value, as a record carries it: a digest of its canonical JSON. The
     classifier and the sub-reasons only ask whether a value changed, and a value can hold text
-    (a tool name in tool_choice, a schema in text.format), so the value itself never leaves."""
-    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
-                          .encode()).hexdigest()[:32]
+    (a tool name in tool_choice, a schema in text.format), so the value itself never leaves. With
+    the per-install key the digest is keyed, so a short value cannot be guessed from it."""
+    data = json.dumps(value, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8", "surrogatepass")
+    if key:
+        return hmac.new(key, data, hashlib.sha256).hexdigest()[:32]
+    return hashlib.sha256(data).hexdigest()[:32]
 
 
 class RecordError(ValueError):
@@ -66,7 +84,7 @@ class RecordError(ValueError):
 @dataclass
 class TurnRecord:
     # -- identity --------------------------------------------------------------------------
-    provider: str  # anthropic | openai (any OpenAI-compatible server)
+    provider: str  # anthropic | openai (any OpenAI-compatible server) | gemini (generateContent)
     api: str  # chat | responses
     model: str  # as requested
     session_id: str
@@ -74,10 +92,17 @@ class TurnRecord:
     request_id: str
     task_id: str | None = None
     session_is_user: bool = False  # the session id is an end-user id, not a conversation id
+    # No conversation id came with the request: the session is the edge's default (or an end-user
+    # id) and holds every conversation that named none. A new opening message there is a new
+    # conversation, not an edit of the previous one.
+    session_shared: bool = False
     fork_of: str | None = None  # X-Prefixwise-Fork-Of
     compaction_event: bool = False
     stream: bool = False
     previous_response_id: str | None = None  # OpenAI Responses: a stitched turn
+    # Anthropic message threads: a continue request whose previous response this edge never saw, so
+    # the conversation it stands for is not known (the blocks are only its new messages)
+    thread_start_unseen: bool = False
     # -- the request, as the provider received it (no text) ---------------------------------
     blocks: list[BlockFingerprint] = field(default_factory=list)
     params: dict = field(default_factory=dict)
@@ -96,6 +121,21 @@ class TurnRecord:
     error: str | None = None  # set on a failure record (no verdict)
     usage: dict = field(default_factory=dict)
     response_model: str | None = None  # the model the provider says answered (priced by it)
+    # Google Cloud (Vertex AI): the location the request was sent to (global, us, eu, us-east5), from
+    # its URL or the client's region. It sets the price; no model id names it. None elsewhere.
+    vertex_location: str | None = None
+    # Azure: the zone the request's deployment is declared in (global, us, eu, apac:
+    # PREFIXWISE_AZURE_DEPLOYMENTS), and the model declared behind it, if any (priced when the model
+    # the response names has no rate). They set the price; nothing in the request or response says
+    # them. None for an undeclared deployment and elsewhere.
+    azure_zone: str | None = None
+    azure_model: str | None = None
+    # Azure: the deployment as sent, when it is not `model` (the deployment path's URL names it, the body
+    # another): a response that echoes it names no model. Carried only with the fields above.
+    azure_deployment: str | None = None
+    # Server-side fallback: the model the request asked for, when a fallback model answered (then
+    # `model` is the model that answered, whose lane and cache the turn is)
+    fallback_from: str | None = None
     response_id: str | None = None
     native_reason: str | None = None  # the provider's own cache-miss reason, if it gave one
     latency_ms: float | None = None  # upstream time
@@ -113,9 +153,31 @@ class TurnRecord:
         d = asdict(self)  # deep copies: nested lists are not shared with the record
         # Added in 0.11.4 and almost always False: left out then, so a 0.11.3 collector still reads the record.
         # no_prefix_cache (0.11.7) likewise.
-        for name in ("session_unprotected", "no_prefix_cache"):
+        for name in ("session_unprotected", "no_prefix_cache", "continuation"):  # (continuation: Gemini, 0.13.0)
             if not d["facts"].get(name):
                 d["facts"].pop(name, None)
+        # session_shared likewise: left out when False, so an older collector still reads those records
+        # (it refuses a record that carries it: upgrade the collector before the edges).
+        if not d.get("session_shared"):
+            d.pop("session_shared", None)
+        # thread_start_unseen and fallback_from (after 0.12.8) likewise.
+        if not d.get("thread_start_unseen"):
+            d.pop("thread_start_unseen", None)
+        if d.get("fallback_from") is None:
+            d.pop("fallback_from", None)
+        if d.get("vertex_location") is None:  # likewise (after 0.12.8): only Google Cloud requests carry it
+            d.pop("vertex_location", None)
+        for name in ("azure_zone", "azure_model", "azure_deployment"):  # likewise: only declared Azure deployments
+            if d.get(name) is None:
+                d.pop(name, None)
+        for b in d["blocks"]:  # a block's `rebuilt` and `rendered` (after 0.12.8) likewise
+            if not b.get("rebuilt"):
+                b.pop("rebuilt", None)
+            if not b.get("rendered"):
+                b.pop("rendered", None)
+            unspaced = b.pop("unspaced", "")  # (after 0.13.0) in `volatile`: see UNSPACED_TAG
+            if unspaced:
+                b["volatile"] = [*b["volatile"], UNSPACED_TAG + unspaced]
         return d
 
     @classmethod
@@ -140,8 +202,26 @@ class TurnRecord:
         for b in blocks:
             if not isinstance(b.volatile, list) or not all(isinstance(k, str) for k in b.volatile):
                 raise RecordError("a block's volatile kinds must be a list of strings")
+            tagged = [k for k in b.volatile if k.startswith(UNSPACED_TAG)]
+            if tagged:  # the unspaced hash, as an edge after 0.13.0 sends it (UNSPACED_TAG)
+                if len(tagged) > 1 or b.unspaced:
+                    raise RecordError("a block carries more than one unspaced hash")
+                b.unspaced = tagged[0][len(UNSPACED_TAG):]
+                if len(b.unspaced) != 64:  # (an empty tag too: an edge sends the tag only with a hash)
+                    raise RecordError("a block's unspaced hash is not a 64-character digest")
+                b.volatile = [k for k in b.volatile if not k.startswith(UNSPACED_TAG)]
+            if not (b.unspaced == "" or (isinstance(b.unspaced, str) and len(b.unspaced) == 64)):
+                raise RecordError("a block's unspaced hash is not a 64-character digest")
             if not all(isinstance(getattr(b, h), str) and len(getattr(b, h)) == 64 for h in ("raw", "canonical", "masked")):
                 raise RecordError("a block hash is not a 64-character digest")
+            if not isinstance(b.rebuilt, bool) or not (b.rendered == "" or (isinstance(b.rendered, str)
+                                                                             and len(b.rendered) == 64)):
+                raise RecordError("a block's rebuilt must be a boolean and its rendered hash a 64-character digest")
+        if d.get("vertex_location") is not None and not isinstance(d["vertex_location"], str):
+            raise RecordError("record field 'vertex_location' must be a string")
+        for name in ("azure_zone", "azure_model", "azure_deployment"):
+            if d.get(name) is not None and not isinstance(d[name], str):
+                raise RecordError(f"record field {name!r} must be a string")
         rest = {k: v for k, v in d.items() if k not in ("blocks", "facts")}
         if not isinstance(rest.get("usage", {}), dict) or not isinstance(rest.get("params", {}), dict):
             raise RecordError("usage and params must be objects")

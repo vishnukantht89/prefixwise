@@ -535,7 +535,48 @@ class EngineFleet:
                 "caches": [{"label": label, **x} for label, x in zip(self.labels, snaps)]}
 
 
-CLOUD_HOSTS = ("api.openai.com", "api.anthropic.com")
+# Azure OpenAI and Microsoft Foundry resources: <resource>.openai.azure.com, <resource>.services.ai.azure.com,
+# <resource>.cognitiveservices.azure.com, and the same in Azure Government (.azure.us) and Azure China (.azure.cn).
+AZURE_HOSTS = tuple(f"{name}.azure.{tld}" for tld in ("com", "us", "cn")
+                    for name in ("openai", "services.ai", "cognitiveservices"))
+CLOUD_HOSTS = ("api.openai.com", "api.anthropic.com", "googleapis.com", *AZURE_HOSTS)  # (and their subdomains)
+
+
+def url_host(url: str | None) -> str:
+    """A URL's host as the network sees it: lowercased, IDNA-normalised (so a full-width or ideographic
+    full stop is a dot, as it is when the name is resolved) and without a trailing dot; "" for none."""
+    import urllib.parse
+    try:
+        host = urllib.parse.urlsplit(url or "").hostname or ""
+    except ValueError:
+        return ""
+    try:
+        host = host.encode("idna").decode("ascii")
+    except UnicodeError:  # not a name IDNA can encode: compared as written
+        pass
+    return host.lower().rstrip(".")
+
+
+def host_in(url: str | None, domains) -> bool:
+    """The URL's host is one of `domains`, or a subdomain of one (see url_host)."""
+    host = url_host(url)
+    return bool(host) and (host in domains or host.endswith(tuple("." + d for d in domains)))
+
+
+def azure_host(url: str | None) -> bool:
+    """The URL's host is an Azure OpenAI or Foundry resource (one of AZURE_HOSTS, or a subdomain)."""
+    return host_in(url, AZURE_HOSTS)
+
+
+def gemini_host(url: str | None) -> bool:
+    """The URL's host serves Gemini's generateContent (see url_host): the Gemini API
+    (generativelanguage.googleapis.com) or Vertex AI (aiplatform.googleapis.com, the global endpoint;
+    <location>-aiplatform.googleapis.com, a regional one; aiplatform.<us|eu>.rep.googleapis.com, the
+    multi-regional ones the google-genai SDK calls for locations `us` and `eu`)."""
+    host = url_host(url)
+    return (host in ("generativelanguage.googleapis.com", "aiplatform.googleapis.com")
+            or host.endswith("-aiplatform.googleapis.com")
+            or (host.startswith("aiplatform.") and host.endswith(".rep.googleapis.com")))
 
 
 def probe_upstream(upstream_url: str, timeout: float = 1.5, api_key: str | None = None) -> dict:
@@ -556,8 +597,7 @@ def probe_upstream(upstream_url: str, timeout: float = 1.5, api_key: str | None 
 
     base = upstream_url.rstrip("/").removesuffix("/v1")
     out: dict = {"engine": None, "version": None, "publishes_events": None, "cache_report": None, "notes": []}
-    host = urllib.parse.urlsplit(base).hostname or ""
-    if host in CLOUD_HOSTS or host.endswith(tuple("." + h for h in CLOUD_HOSTS)):
+    if host_in(base, CLOUD_HOSTS):
         return out
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
 

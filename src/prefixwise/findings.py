@@ -8,6 +8,8 @@ waste cost, the fix for each cause, and what was expected.
 
 from __future__ import annotations
 
+import re
+
 from . import metrics
 from .fixes import DETAIL_ADVICE, FIX_ADVICE, FIX_STATUS
 from .pricing import PriceTable
@@ -18,12 +20,12 @@ TTL_5M, TTL_1H = 300.0, 3600.0
 # One sentence per cause: what happened, in words that do not need the docs.
 CAUSE_PLAIN = {
     "none": "served from cache",
-    "first_write": "first request of a session: nothing to reuse yet",
+    "first_write": "first request of a session or a new conversation: nothing of its own to reuse yet",
     "model_switch": "switched model: each model has its own cache",
     "volatile_system": "the system prompt changed only in a date, time or id",
     "system_edit": "the system prompt was edited",
     "tool_reserialize": "the same tools were sent in a different order or format",
-    "tool_catalog_change": "tools were added or removed",
+    "tool_catalog_change": "tools were added, removed or changed",
     "compaction_rewrite": "the conversation was compacted (summarised)",
     "history_edit": "earlier messages were rewritten",
     "tool_result_mutation": "an earlier tool result was re-rendered differently",
@@ -56,6 +58,7 @@ DETAIL_PLAIN = {
     "cache_key_changed": "prompt_cache_key changed between turns",
     "session_header_dropped": "the worker runs session radix cache, but the session was sent only in an "
                               "x-session-id header, which SGLang does not read, so its KV was evicted first",
+    "whitespace_only": "only whitespace changed (a formatter or serializer re-formatting it?)",
 }
 
 
@@ -186,7 +189,8 @@ def ttl_advice(ledger, since: float | None = None, until: float | None = None,
     """Per Anthropic model: could the 1-hour cache have paid on this ledger?
 
     Each row's own cache lifetime is in `cache_ttl_seconds` (schema 5). Kept by 1 hour: the
-    ttl_expired misses on the 5-minute cache whose gap was within the hour, except ttl_shortened
+    ttl_expired misses on the 5-minute cache whose entry was less than an hour old (counted from when
+    the turn that wrote it was sent; from its end on rows older than schema 9), except ttl_shortened
     (they asked for 1 hour already). Under 1 hour their rewrites would have been reads (saved);
     every other 5-minute write is billed at the 1-hour rate instead (extra). Writes already on
     1 hour cost nothing more; rows without a known lifetime (older ledgers, OpenAI) are left out.
@@ -206,12 +210,15 @@ def ttl_advice(ledger, since: float | None = None, until: float | None = None,
     if until is not None:
         clauses.append("recorded_at < ?")
         args.append(until)
-    sql = (f"SELECT model, prompt_tokens, COALESCE(cache_write_tokens, 0), cause, gap_seconds, "
-           f"cache_ttl_seconds, detail FROM entries WHERE {' AND '.join(clauses)}")
+    # The entry's age (since the turn that wrote it was sent) is what a lifetime is counted against;
+    # rows from before schema 9 have only the idle gap.
+    sql = (f"SELECT model, prompt_tokens, COALESCE(cache_write_tokens, 0), cause, "
+           f"COALESCE(cache_age_seconds, gap_seconds), cache_ttl_seconds, detail FROM entries "
+           f"WHERE {' AND '.join(clauses)}")
     with ledger.reader() as conn:
         rows = conn.execute(sql, args).fetchall()
     acc: dict = {}
-    for model, prompt, writes, cause, gap, ttl, detail in rows:
+    for model, prompt, writes, cause, age, ttl, detail in rows:
         r = prices.rates_for(model)
         if r is None:
             continue
@@ -220,7 +227,7 @@ def ttl_advice(ledger, since: float | None = None, until: float | None = None,
         if not all(isinstance(x, (int, float)) for x in (w5, w1, read)):
             continue
         a = acc.setdefault(model, {"misses": 0, "saved": 0.0, "extra": 0.0})
-        if cause == "ttl_expired" and ttl == TTL_5M and gap is not None and gap <= TTL_1H \
+        if cause == "ttl_expired" and ttl == TTL_5M and age is not None and age <= TTL_1H \
                 and detail != "ttl_shortened":  # asked for 1 hour already: the downgrade is the problem
             a["misses"] += 1
             a["saved"] += writes * (w5 - read) / 1e6
@@ -254,13 +261,42 @@ def unread_writes(ledger, since: float | None = None, until: float | None = None
             for m, n, tok, cost, priced in rows]
 
 
+_AZURE_PRICED = re.compile(r"^azure/(?:global|us|eu|apac)/")
+
+
+def _priced_by(ledger, since: float | None, until: float | None) -> dict:
+    """For each model (column) that has priced rows recorded with a `priced_model` (Azure's, where the
+    column is the deployment): {"ids": the ids those rows were priced by, "plain": whether the model also
+    has priced rows without one}. {} on a ledger from before schema 10."""
+    clauses, args = ["cost IS NOT NULL"], []
+    for col, op, val in (("recorded_at", ">=", since), ("recorded_at", "<", until)):
+        if val is not None:
+            clauses.append(f"{col} {op} ?")
+            args.append(val)
+    import sqlite3
+    try:
+        with ledger.reader() as conn:
+            rows = conn.execute(f"SELECT DISTINCT model, priced_model FROM entries WHERE {' AND '.join(clauses)}",
+                                args).fetchall()
+    except sqlite3.OperationalError:  # no priced_model column: an older ledger, read as it is
+        return {}
+    out: dict = {}
+    plain = {m for m, p in rows if p is None}
+    for model, priced in rows:
+        if priced is not None:
+            out.setdefault(model, {"ids": set(), "plain": model in plain})["ids"].add(priced)
+    return out
+
+
 def findings(ledger, since: float | None = None, until: float | None = None,
              prices: PriceTable | None = None) -> dict:
     """The facts a person needs, for the whole ledger or a time window."""
     window = {"since": since, "until": until}
     s = metrics.summary(ledger, **window)
     by_cause = metrics.query(ledger, ["requests", "prompt_tokens", "cached_tokens", "avoidable_tokens",
-                                      "avoidable_cost_usd", "requests_wasteful"], by="cause", **window)
+                                      "avoidable_cost_usd", "requests_wasteful", "missed_tokens",
+                                      "missed_cost_usd", "requests_missed", "requests_missed_priced"],
+                             by="cause", **window)
     waste, expected, unexplained = [], [], []
     for r in by_cause:
         cause = r["cause"]
@@ -268,6 +304,9 @@ def findings(ledger, since: float | None = None, until: float | None = None,
             continue
         item = {"cause": cause, "what": CAUSE_PLAIN.get(cause, cause), "requests": r["requests"],
                 "avoidable_tokens": r["avoidable_tokens"], "avoidable_cost_usd": r["avoidable_cost_usd"],
+                # what an expected miss sent again and what that cost: not waste, but on the bill
+                "missed_tokens": r["missed_tokens"], "missed_cost_usd": r["missed_cost_usd"],
+                "requests_missed": r["requests_missed"], "requests_missed_priced": r["requests_missed_priced"],
                 "details": _details(ledger, cause, window)}
         if cause == "unknown":  # not known to be expected, nor waste
             unexplained.append(item)
@@ -280,32 +319,61 @@ def findings(ledger, since: float | None = None, until: float | None = None,
         else:
             expected.append(item)
     waste.sort(key=lambda x: -x["avoidable_tokens"])
-    expected.sort(key=lambda x: -x["requests"])
+    expected.sort(key=lambda x: (-(x["missed_cost_usd"] or 0), -(x["missed_tokens"] or 0), -x["requests"]))  # what cost most first
     table = prices or PriceTable.load(None)
-    unpriced, approximate = [], []
-    for row in metrics.query(ledger, ["requests", "requests_priced"], by="model", **window):
+    unpriced, approximate, earlier_rate = [], [], []
+    priced_by = _priced_by(ledger, since, until)  # Azure rows: {deployment: {ids priced}}; the rest have none
+    for row in metrics.query(ledger, ["requests", "requests_priced", "prompt_tokens"], by="model", **window):
         model = row["model"]
         if not model or not row["requests"]:
             continue
         if not row["requests_priced"]:  # from the rows, as they were priced: not from today's table
-            unpriced.append(model)
+            if row["prompt_tokens"]:  # (none of its responses reported usage: counted below, not a missing rate)
+                unpriced.append(model)
             continue
+        for priced in sorted(priced_by.get(model, {}).get("ids", ())):
+            # On Azure the model column is the deployment: what was priced is the model the response named
+            # (or the one declared behind the deployment), in its zone.
+            key, _, approx = table.resolve(priced)
+            name = _AZURE_PRICED.sub("", priced)
+            if approx and (model if name == model else f"{model} ({name})", key) not in approximate:
+                approximate.append((model if name == model else f"{model} ({name})", key))
+        if model in priced_by and not priced_by[model]["plain"]:
+            continue  # only Azure rows: their model column was not what was priced
         key, rates, approx = table.resolve(model)
         if approx:
             approximate.append((model, key))
+        elif rates and rates.get("priced_since"):
+            # Its own rates joined the table on that date. Rows priced before it used a related
+            # model's rate, and stored costs are kept as computed then (docs/DATA.md).
+            clauses, args = ["model = ?", "cost IS NOT NULL", "price_as_of < ?"], [model, rates["priced_since"]]
+            for col, op, val in (("recorded_at", ">=", since), ("recorded_at", "<", until)):
+                if val is not None:
+                    clauses.append(f"{col} {op} ?")
+                    args.append(val)
+            with ledger.reader() as conn:
+                n = conn.execute("SELECT COUNT(*) FROM entries WHERE " + " AND ".join(clauses), args).fetchone()[0]
+            if n:
+                earlier_rate.append((model, n, rates["priced_since"]))
     from .classifier import CACHE_NOT_REPORTED
     clauses, args = ["cause = 'unknown'", _starts_with("evidence")], [CACHE_NOT_REPORTED, CACHE_NOT_REPORTED]
+    # Answered requests whose response reported no usage: they have no cost, whatever the table holds.
+    silent, silent_args = ["error IS NULL", "cost IS NULL", "prompt_tokens = 0"], []
     for col, op, val in (("recorded_at", ">=", since), ("recorded_at", "<", until)):
         if val is not None:
             clauses.append(f"{col} {op} ?")
             args.append(val)
+            silent.append(f"{col} {op} ?")
+            silent_args.append(val)
     with ledger.reader() as conn:
         not_reported = conn.execute("SELECT COUNT(*) FROM entries WHERE " + " AND ".join(clauses), args).fetchone()[0]
+        no_usage = conn.execute("SELECT COUNT(*) FROM entries WHERE " + " AND ".join(silent), silent_args).fetchone()[0]
     errors = metrics.query(ledger, ["requests_failed"], by="error", **window)
     statuses = metrics.query(ledger, ["requests_failed"], by="status", **window)
     summary = {k: s[k] for k in ("requests", "requests_failed", "prompt_tokens", "cached_tokens",
                                  "cache_hit_rate", "avoidable_tokens", "avoidable_share",
                                  "cost_usd", "avoidable_cost_usd", "requests_priced",
+                                 "missed_tokens", "missed_cost_usd",
                                  "tasks_successful", "tokens_per_successful_task")}
     summary["cache_hit_rate_if_fixed"] = hit_rate_if_fixed(summary)
     return {"summary": summary,
@@ -316,10 +384,172 @@ def findings(ledger, since: float | None = None, until: float | None = None,
             "ttl": ttl_advice(ledger, prices=table, **window),
             "unread_writes": unread_writes(ledger, **window),
             "unpriced_models": sorted(unpriced), "approximate_prices": sorted(approximate),
+            # of those, the models today's table has a row for: these requests were not priced when recorded
+            "unpriced_listed": sorted(listed := [m for m in unpriced if table.row_of(m)[1] is not None]),
+            # ... and of those, the models whose unpriced requests were all recorded before the row's priced_since
+            "unpriced_before_row": sorted(m for m in listed if _recorded_before_row(ledger, m, table, since, until)),
+            "no_usage_requests": no_usage, "priced_at_an_earlier_rate": sorted(earlier_rate),
             "bill": bill(ledger, **window),
             "cache_not_reported": not_reported,
             "unexplained_share": unexplained_share(ledger, since, until),
-            "observed_lifetimes": observed_lifetimes(ledger, since, until)}
+            "observed_lifetimes": observed_lifetimes(ledger, since, until),
+            "tasks": task_costs(ledger, since, until)}
+
+
+def _recorded_before_row(ledger, model: str, table: PriceTable, since: float | None, until: float | None) -> bool:
+    """Whether every unpriced request of `model` (answered, with usage, no cost) was recorded before the date its
+    row joined the table (`priced_since`): then the table of the day had no row for it. False when the row has
+    no such date, so the ledger cannot tell (a row older than the field, or one from a price file)."""
+    from datetime import datetime, timezone
+    row = table.row_of(model)[1] or {}
+    joined = row.get("priced_since")
+    if not joined:
+        return False
+    cut = datetime.fromisoformat(joined).replace(tzinfo=timezone.utc).timestamp()
+    clauses, args = ["model = ?", "cost IS NULL", "error IS NULL", "prompt_tokens > 0"], [model]
+    for col, op, val in (("recorded_at", ">=", since), ("recorded_at", "<", until)):
+        if val is not None:
+            clauses.append(f"{col} {op} ?")
+            args.append(val)
+    where = " AND ".join(clauses)
+    with ledger.reader() as conn:
+        total, before = conn.execute(f"SELECT COUNT(*), SUM(CASE WHEN recorded_at IS NULL OR recorded_at < ? THEN 1 "
+                                     f"ELSE 0 END) FROM entries WHERE {where}", [cut, *args]).fetchone()
+    return bool(total) and before == total
+
+
+def task_costs(ledger, since: float | None = None, until: float | None = None) -> dict | None:
+    """What the tasks with a recorded outcome cost, and what a success cost: the unit a person
+    decides by. None when no task with requests in the window has an outcome.
+
+    A task's tokens and dollars are those of its requests that got a verdict (as in
+    prefixwise.metrics), and with a window only of its requests inside it (`window_only`).
+    `tasks_cut` counts the tasks that also have requests outside the window: they cost more than
+    is counted here. The cost of a success includes
+    the failed tasks: they were paid for too. Dollars are given only when every such request is
+    priced; a partial sum would understate them. The avoidable dollars need more: a request can be
+    priced and its avoidable part not (a price file with no cache-read rate), and then they are not
+    given either. `unresolved` counts the tasks that have requests and no outcome yet: they are in
+    none of the sums here."""
+    clauses, args = [], []
+    for op, val in ((">=", since), ("<", until)):
+        if val is not None:
+            clauses.append(f"recorded_at {op} ?")
+            args.append(val)
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    rows = f"(SELECT *, ({metrics.OK}) AS ok FROM entries{where})"
+    with ledger.reader() as conn:
+        by_outcome = conn.execute(
+            f"""SELECT t.success, COUNT(DISTINCT t.task_id), SUM(e.ok),
+                       SUM(CASE WHEN e.ok AND e.cost IS NOT NULL THEN 1 ELSE 0 END),
+                       SUM(CASE WHEN e.ok THEN e.cost END),
+                       SUM(CASE WHEN e.ok THEN e.prompt_tokens + COALESCE(e.completion_tokens, 0) END)
+                FROM {rows} e JOIN tasks t ON e.task_id = t.task_id GROUP BY t.success""", args).fetchall()
+        if not by_outcome:
+            return None
+        causes = conn.execute(
+            f"""SELECT e.cause, SUM(e.avoidable_tokens), SUM(e.avoidable_cost),
+                       SUM(CASE WHEN e.avoidable_cost IS NULL THEN 1 ELSE 0 END)
+                FROM {rows} e JOIN tasks t ON e.task_id = t.task_id
+                WHERE e.ok AND e.avoidable_tokens > 0 GROUP BY e.cause""", args).fetchall()
+        unresolved = conn.execute(
+            f"""SELECT COUNT(DISTINCT task_id) FROM entries{where}{' AND' if where else ' WHERE'} task_id IS NOT NULL
+                AND task_id != '' AND task_id NOT IN (SELECT task_id FROM tasks)""", args).fetchone()[0]
+        cut = 0
+        if where:  # resolved tasks counted here that also have requests outside the window, with a
+            # verdict (a failed request is in none of the sums, so leaving it out changes nothing); a
+            # row with no time (written before 0.3.1) is outside every window
+            cut = conn.execute(
+                f"""SELECT COUNT(DISTINCT task_id) FROM entries
+                    WHERE (recorded_at IS NULL OR NOT ({' AND '.join(clauses)})) AND ({metrics.OK})
+                    AND task_id IN (SELECT task_id FROM tasks)
+                    AND task_id IN (SELECT task_id FROM entries{where})""", args + args).fetchone()[0]
+    got = {bool(r[0]): r for r in by_outcome}
+    zero = (None, 0, 0, 0, None, None)
+    ok, bad = got.get(True, zero), got.get(False, zero)
+    both = lambda i: (ok[i] or 0) + (bad[i] or 0)  # noqa: E731
+    all_priced = both(3) == both(2)  # every request with a verdict has a cost (none at all: nothing was spent)
+    successful, tokens = ok[1], both(5)
+    # The avoidable dollars are known when the requests are priced and every avoidable row has its own.
+    avoidable_known = all_priced and not any(c[3] for c in causes)
+    avoidable_tokens = sum(c[1] for c in causes)
+    causes = [(c[0], c[1], max(0.0, c[2] or 0.0), c[3]) for c in causes]  # (an odd price file: never negative)
+    avoidable_cost = sum(c[2] for c in causes) if avoidable_known else None
+    out = {"resolved": ok[1] + bad[1], "successful": successful, "failed": bad[1], "unresolved": unresolved,
+           "window_only": since is not None or until is not None, "tasks_cut": cut,
+           "tokens": tokens, "tokens_failed": bad[5] or 0,
+           "tokens_per_successful": tokens / successful if successful else None,
+           "avoidable_tokens": avoidable_tokens,
+           "cost_usd": both(4) if all_priced else None,
+           "cost_failed_usd": (bad[4] or 0) if all_priced else None,
+           "cost_per_successful_usd": both(4) / successful if all_priced and successful else None,
+           "avoidable_cost_usd": avoidable_cost,
+           "top_waste": None}
+    if causes:
+        # The cause that wasted most: by dollars where they are known, else by tokens. `share` is
+        # its part of the avoidable total in that same unit.
+        size = (lambda c: c[2]) if avoidable_known else (lambda c: c[1])
+        total = avoidable_cost if avoidable_known else avoidable_tokens
+        top = max(causes, key=lambda c: (size(c), c[1], c[0]))
+        out["top_waste"] = {"cause": top[0], "what": CAUSE_PLAIN.get(top[0], top[0]), "avoidable_tokens": top[1],
+                            "avoidable_cost_usd": top[2] if avoidable_known else None,
+                            "share": size(top) / total if total else None}
+    return out
+
+
+def _small(x: float) -> str:
+    """Dollars, with a sum too small for four decimals said as such, not as $0.0000."""
+    return "under $0.0001" if 0 < x < 0.00005 else _usd(x)
+
+
+def _tasks(t: dict | None, span: str = "window") -> list[str]:
+    """The report's lines on what a finished task cost. `span` names what a time window is to the
+    reader: "window" for `report --since`, "run" for the summary `prefixwise run` prints."""
+    if not t:
+        return []
+    n, ok, bad = t["resolved"], t["successful"], t["failed"]
+    dollars = t["cost_usd"] is not None
+    spent = _small(t["cost_usd"]) if dollars else f"{_n(t['tokens'])} tokens"
+    here = f" in this {span}" if t["tasks_cut"] else ""
+    head = f"Tasks: {n:,} with an outcome, {ok:,} succeeded."
+    if not ok:
+        head = f"Tasks: {n:,} with an outcome, none succeeded: {spent} spent on {'it' if n == 1 else 'them'}{here}."
+    else:
+        each = (f"{_small(t['cost_per_successful_usd'])} ({_n(t['tokens_per_successful'])} tokens)" if dollars
+                else f"{_n(t['tokens_per_successful'])} tokens")
+        head += f" Each success cost {each}{here}"
+        if bad:
+            lost = t["cost_failed_usd"] if dollars else t["tokens_failed"]
+            total = t["cost_usd"] if dollars else t["tokens"]
+            head += (f", the {'failed task' if bad == 1 else f'{bad:,} failed tasks'} included: "
+                     f"{'it was' if bad == 1 else 'they were'} "
+                     f"{_small(lost) if dollars else _n(lost) + ' tokens'} of the {spent} spent"
+                     + (f" ({share_pct(lost / total)})" if total else ""))
+        head += "."
+    lines = [head]
+    w = t["top_waste"]
+    if w and t["avoidable_tokens"]:
+        if t["avoidable_cost_usd"] is not None and t["cost_usd"]:
+            per = f"{_small(t['avoidable_cost_usd'] / ok)} a success, " if ok else ""
+            amount = f"{per}{share_pct(t['avoidable_cost_usd'] / t['cost_usd'])} of what they cost"
+        else:  # no dollars for them, or tasks that cost nothing (a model priced at zero)
+            amount = f"{_n(t['avoidable_tokens'])} tokens" + (
+                " (their dollars are not known: a rate is missing for them)"
+                if dollars and t["avoidable_cost_usd"] is None else "")
+        part = ("" if w["share"] is None else "Most of it: " if w["share"] > 0.5
+                else f"The largest part ({share_pct(w['share'])}): ")
+        lines.append(f"  Avoidable on these tasks: {amount}." + (f" {part}{w['what']}." if part else ""))
+    if not dollars:
+        lines.append("  No dollars: not every request of these tasks is priced.")
+    if t["tasks_cut"]:
+        m = t["tasks_cut"]
+        lines.append(f"  {m:,} of these tasks also {'have' if m != 1 else 'has'} requests outside this {span}, which are "
+                     f"not counted: {'they' if m != 1 else 'it'} cost more than this.")
+    if t["unresolved"]:
+        m = t["unresolved"]
+        lines.append(f"  {m:,} more task{'s have' if m != 1 else ' has'} requests and no outcome yet, and "
+                     f"{'are' if m != 1 else 'is'} not counted here: prefixwise task ID --success (or --failure).")
+    return lines
 
 
 def observed_lifetimes(ledger, since: float | None = None, until: float | None = None) -> list[dict]:
@@ -374,6 +604,27 @@ def _usd(x) -> str:
     return f"${x:,.2f}" if abs(x) >= 1 or x == 0 else f"${x:.4f}"  # cents need precision
 
 
+def _missed(e: dict, bill) -> str:
+    """What an expected miss cost, for the report: the tokens sent again that the cache had held, their
+    cost above a cache read, and its share of the bill. Empty when the ledger has no such figure (a
+    cause it is not computed for, rows from before 0.12.9)."""
+    tokens, cost = e.get("missed_tokens"), e.get("missed_cost_usd")
+    if not tokens:
+        return ""
+    # The figure covers the requests that have one, which can be fewer than the cause's count (a
+    # prompt that had also changed, a previous turn of unknown size, rows from an older version),
+    # and the dollars cover the priced ones among those: say so when the numbers differ.
+    n, with_figure, priced = e.get("requests") or 0, e.get("requests_missed") or 0, e.get("requests_missed_priced") or 0
+    scope = f"on {with_figure:,} of them, " if with_figure and with_figure != n else ""
+    money = ""
+    if cost and cost >= 0.00005:  # (a sum that would print as $0.0000 says nothing)
+        money = (f", {_usd(cost)} more than reading them"
+                 + (f" on the {priced:,} that {'is' if priced == 1 else 'are'} priced"
+                    if priced and priced != with_figure else "")
+                 + (f", {_share(cost, bill)} of the bill" if bill else ""))
+    return f" ({scope}{_n(tokens)} tokens the cache had held were sent again{money})"
+
+
 def _req(n: int) -> str:
     return f"{n:,} request{'s' if n != 1 else ''}"
 
@@ -412,9 +663,32 @@ def render(f: dict, command: str = "serve", headline: bool = True) -> str:
         if f.get("approximate_prices"):
             lines.append("Priced at a related model's rate: " + "; ".join(f"{m} as {k}" for m, k in f["approximate_prices"])
                          + " (add the exact rates with --prices FILE).")
-        if f.get("unpriced_models"):
-            lines.append("Not priced: " + ", ".join(f["unpriced_models"])
-                         + " (not in the price table; `prefixwise prices` lists it, --prices FILE adds rates).")
+        if f.get("priced_at_an_earlier_rate"):
+            lines.append("Priced before the model had its own rates, at a related model's: " + "; ".join(
+f"{n:,} request{'' if n == 1 else 's'} on {m} (recorded before the table of {since})"
+                for m, n, since in f["priced_at_an_earlier_rate"])
+                + ". Stored costs are kept as computed then.")
+        listed = set(f.get("unpriced_listed") or ())  # (a newer findings dict; an older one lists none)
+        missing = [m for m in f.get("unpriced_models") or [] if m not in listed]
+        if missing:
+            lines.append("Not priced: " + ", ".join(missing)
+                         + " (not in the price table: `prefixwise prices` shows the table, --prices FILE adds rates).")
+        before = set(f.get("unpriced_before_row") or ()) & listed
+        for names, why in (
+                (sorted(before), "recorded before the price table had {rows}; stored costs are kept as computed then"),
+                (sorted(listed - before), "the price table now has {rows}; these requests were not priced when "
+                                          "recorded, by an older table without {the} or because {the} did not price "
+                                          "them: a rate that had ended, a service tier, modality or cache write "
+                                          "{the} does not price, or a Gemini call recorded in another provider's "
+                                          "usage shape")):
+            if names:
+                one = len(names) == 1
+                lines.append("Not priced: " + ", ".join(names) + " (" + why.format(
+                    rows="a row for it" if one else "a row for each", the="the row" if one else "its row") + ").")
+        if f.get("no_usage_requests"):
+            n = f["no_usage_requests"]
+            lines.append(f"No cost for {n:,} request{'' if n == 1 else 's'} whose response{'' if n == 1 else 's'} "
+                         "reported no usage.")
         if f["waste"]:
             waste_usd = ""
             if s["requests_priced"]:
@@ -427,6 +701,8 @@ def render(f: dict, command: str = "serve", headline: bool = True) -> str:
                              f"{_n(w['avoidable_tokens'])} tokens{cost}).")
                 for d in w.get("details") or []:
                     lines.append(f"     {d['requests']} of these: {d['what']}.")
+                    if d["detail"] in DETAIL_FIX:
+                        lines.append(f"     For those: {DETAIL_FIX[d['detail']]}")
                 if w.get("fix"):
                     lines.append(f"     Fix: {w['fix']}")
                 if w.get("proxy_fix"):
@@ -460,7 +736,7 @@ def render(f: dict, command: str = "serve", headline: bool = True) -> str:
             lines.append(f"Cause not determined for {n} request{'s' if n != 1 else ''} "
                          "(`prefixwise report --detail` shows the evidence).")
     if f["expected"]:
-        parts = [f"{e['requests']} x {e['what']}" for e in f["expected"][:4]]
+        parts = [f"{e['requests']:,} x {e['what']}{_missed(e, s.get('cost_usd'))}" for e in f["expected"][:4]]
         lines.append("Expected misses (not waste): " + "; ".join(parts) + ".")
         for e in f["expected"]:
             for d in e.get("details") or []:
@@ -501,12 +777,15 @@ def render(f: dict, command: str = "serve", headline: bool = True) -> str:
     if f["failures"]:
         parts = [f"{x['requests']} x {x['error']}" for x in f["failures"]]
         lines.append("Failed requests (no verdict): " + ", ".join(parts) + ".")
+        if any(x["error"] == "prefixwise_proxy_error" for x in f["failures"]):
+            lines.append("  prefixwise_proxy_error: Prefixwise got no usable answer from the upstream (it could not be "
+                         "reached, timed out, or broke off). The client was sent the reason in a 502; check the "
+                         "upstream URL the proxy printed when it started.")
     if f.get("rejected_credentials"):
         lines.append("The provider rejected the credentials (401/403). Prefixwise passes your agent's own API key "
                      "through; an agent signed in with a subscription instead of an API key (for example Codex "
                      "with a ChatGPT login) cannot be routed through a proxy.")
-    if s["tasks_successful"]:
-        lines.append(f"Tokens per successful task: {_n(s['tokens_per_successful_task'])}.")
+    lines.extend(_tasks(f.get("tasks"), span="run" if command == "run" else "window"))
     return "\n".join(lines)
 
 

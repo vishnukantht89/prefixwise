@@ -7,14 +7,16 @@ extended-thinking docs (Nov 2026), Claude Code / Codex / opencode / LiteLLM issu
 
   ttl_shortened      The previous request asked for a 1-hour cache on every breakpoint
                      (and used no server tools, which add a 5-minute breakpoint), yet
-                     Anthropic reports its write in the 5-minute bucket only, and more
-                     than 5 minutes passed before this request was sent. Promotes a
+                     Anthropic reports its write in the 5-minute bucket only, and this
+                     request was sent more than 5 minutes after that one was sent (the
+                     entry's age: the previous turn's generation time counts). Promotes a
                      routing_miss/unknown to ttl_expired.
   lookback_exceeded  Anthropic checks at most 20 positions back from each breakpoint
                      (a run of tool_use blocks, or of tool_result blocks, is one
                      position). Claimed when tools, system and earlier messages are
                      provably unchanged, the previous request wrote at its breakpoint,
-                     the gap is within 5 minutes, and every breakpoint now is at least
+                     this request was sent within 5 minutes of that one being sent (so
+                     even a 5-minute write was alive), and every breakpoint now is at least
                      22 positions past that write (20 per the docs, plus a margin for
                      how blocks are counted). Promotes routing_miss/unknown to
                      breakpoint_misplaced: an earlier breakpoint fixes it.
@@ -52,9 +54,10 @@ extended-thinking docs (Nov 2026), Claude Code / Codex / opencode / LiteLLM issu
                      not exist yet.
   volatile_prefix_at_start
                      The first request of a session (first_write), reading nothing, within the
-                     cache window of another session's completed request with the same model,
-                     credential and tools (canonically) and a system prompt that differs only in
-                     volatile values (a timestamp set at session start, a per-user id): a restart,
+                     cache window (5 minutes, counted from when that request was sent) of another
+                     session's completed request with the same model, credential and tools
+                     (canonically) and a system prompt that differs only in volatile values (a
+                     timestamp set at session start, a per-user id): a restart,
                      or another user of the same prompt, recomputed a prefix it could have
                      shared. Says what differed (dates/times, ids, or mixed), from per-kind masked
                      keys; no text is kept. Any provider; on Anthropic the other request must have
@@ -63,9 +66,9 @@ extended-thinking docs (Nov 2026), Claude Code / Codex / opencode / LiteLLM issu
                      size is not measured, so the cause stays first_write with no avoidable
                      tokens; the report prints the fix.
   shared_prefix_not_reused
-                     Anthropic: the first request of a session, within 5 minutes of
-                     another session's request (same model, credentials, tools and
-                     system prompt) that wrote an entry ending inside tools/system,
+                     Anthropic: the first request of a session, sent within 5 minutes
+                     of another session's request being sent (same model, credentials,
+                     tools and system prompt) that wrote an entry ending inside tools/system,
                      with a breakpoint here that could reach it, yet it read little.
   cache_key_changed  OpenAI prompt_cache_key differs from the previous turn's.
   session_header_dropped
@@ -84,6 +87,7 @@ extended-thinking docs (Nov 2026), Claude Code / Codex / opencode / LiteLLM issu
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import re
 from dataclasses import dataclass, field
@@ -91,11 +95,12 @@ from dataclasses import dataclass, field
 import threading
 from collections import OrderedDict
 
-from .fingerprint import mask_only, mask_volatiles, schema_sets
+from .classifier import MARKERS_MIN_PROMPT  # twice the largest minimum cacheable prefix of any Claude model
+from .fingerprint import cache_markers, mask_only, mask_volatiles, rendered_bytes, schema_sets, without_cache_markers
+from .gemini import facts_view as gemini_facts_view, field as gemini_field
 
 LOOKBACK_POSITIONS = 20  # Anthropic: positions checked per breakpoint, the breakpoint itself first
 LOOKBACK_CLAIM = LOOKBACK_POSITIONS + 2  # claim only this far out: block counting may differ slightly
-MARKERS_MIN_PROMPT = 8192  # twice the largest minimum cacheable prefix of any Claude model
 FANOUT_SECONDS = 1.0  # a request sent this soon after a same-prefix one: its prefill cannot be done
 SHARED_WINDOW = 300.0  # seconds: the default Anthropic cache lifetime
 _THINKING = ("thinking", "redacted_thinking")
@@ -138,10 +143,10 @@ class Facts:
     prompt_tokens: int = 0  # this request's prompt and output, from its usage (output_rerendered reads
     completion_tokens: int = 0  # the previous turn's)
     fanout_age: float | None = None  # seconds since a same-prefix request still in flight was sent
-    shared_age: float | None = None  # seconds since another session wrote an entry inside tools/system
+    shared_age: float | None = None  # seconds since another session sent a request that wrote an entry inside tools/system
     shared_write_pos: int | None = None  # where that entry ends
-    volatile_shared_age: float | None = None  # seconds since another session completed a request whose
-    #   tools+system equal this one's except for volatile values in the system prompt (a fresh timestamp)
+    volatile_shared_age: float | None = None  # seconds since another session sent a (since completed) request
+    #   whose tools+system equal this one's except for volatile values in the system prompt (a fresh timestamp)
     volatile_shared_wrote: bool = False  # that request wrote a cache entry ending inside tools+system
     volatile_shared_kind: str | None = None  # what differed: "date" (dates/times only), "id", or "mixed"
     # SGLang with --enable-session-radix-cache, a client x-session-id, and no body session_id sent: the
@@ -150,31 +155,37 @@ class Facts:
     # The engine keeps no prefix cache (SGLang --disable-radix-cache, which HiSparse requires and
     # deterministic inference sets on most backends): nothing can be read back, so no cause applies.
     no_prefix_cache: bool = False
+    # Gemini: the request resumes a generation that stopped (`continuationToken`), sending the same
+    # contents again by the API's own rule: never a retry.
+    continuation: bool = False
 
 
-def _h(obj) -> str:
-    return hashlib.sha256(json.dumps(obj, sort_keys=False, default=str).encode()).hexdigest()[:16]
+def _digest(data: bytes, key: bytes | None, length: int) -> str:
+    """A digest for comparing only: keyed with the per-install key when there is one, so that what
+    it was made from (a short message, a cache key, a salt) cannot be guessed from it."""
+    if key:
+        return hmac.new(key, data, hashlib.sha256).hexdigest()[:length]
+    return hashlib.sha256(data).hexdigest()[:length]
+
+
+def cache_key_digest(cache_key, key: bytes | None = None) -> str | None:
+    """A request's `prompt_cache_key` as a record carries it: only ever compared for equality."""
+    return _digest(str(cache_key).encode("utf-8", "surrogatepass"), key, 32) if cache_key else None
+
+
+def _h(obj, key: bytes | None = None) -> str:
+    return _digest(json.dumps(obj, sort_keys=False, default=str).encode("utf-8", "surrogatepass"), key, 16)
 
 
 def _strip_markers(value):
-    if isinstance(value, dict):
-        return {k: _strip_markers(v) for k, v in value.items() if k != "cache_control"}
-    if isinstance(value, list):
-        return [_strip_markers(v) for v in value]
-    return value
+    """Without its cache markers; a `cache_control` inside a tool's schema or a tool call's input is
+    content and stays (fingerprint.without_cache_markers)."""
+    return without_cache_markers(value)
 
 
 def _cache_controls(value, out: list) -> None:
-    if isinstance(value, dict):
-        cc = value.get("cache_control")
-        if isinstance(cc, dict):
-            out.append(cc)
-        for k, v in value.items():
-            if k != "cache_control":
-                _cache_controls(v, out)
-    elif isinstance(value, list):
-        for v in value:
-            _cache_controls(v, out)
+    """The cache markers of a request, where the APIs define one (fingerprint.cache_markers)."""
+    cache_markers(value, out)
 
 
 _PREFIX_KEYS: OrderedDict = OrderedDict()  # prefix_key -> the four comparison keys; an agent resends its prefix
@@ -183,7 +194,8 @@ PREFIX_KEYS_CACHE = 4096
 _TIME_KINDS, _ID_KINDS = frozenset({"date", "time"}), frozenset({"id"})
 
 
-def _prefix_keys(prefix_key: str, provider: str, model: str, credential: str, tools, system) -> tuple:
+def _prefix_keys(prefix_key: str, provider: str, model: str, credential: str, tools, system,
+                 key: bytes | None = None) -> tuple:
     """(canonical, masked, masked dates/times only, masked ids only) for tools+system, memoised by the
     raw prefix key: masking a large system prompt costs milliseconds and the same prefix comes back
     every turn. Tools are canonical in every key; only the system prompt is masked."""
@@ -195,8 +207,9 @@ def _prefix_keys(prefix_key: str, provider: str, model: str, credential: str, to
     tools_c = json.dumps(schema_sets(_strip_markers(tools)), sort_keys=True, default=str)
     system_c = json.dumps(_strip_markers(system), sort_keys=True, default=str)
     head = [provider, model, credential, tools_c]
-    keys = (_h(head + [system_c]), _h(head + [mask_volatiles(system_c)]),
-            _h(head + [mask_only(system_c, _TIME_KINDS)]), _h(head + [mask_only(system_c, _ID_KINDS)]))
+    keys = (_h(head + [system_c], key), _h(head + [mask_volatiles(system_c, json_text=True)], key),
+            _h(head + [mask_only(system_c, _TIME_KINDS, json_text=True)], key),
+            _h(head + [mask_only(system_c, _ID_KINDS, json_text=True)], key))
     with _PREFIX_KEYS_LOCK:
         _PREFIX_KEYS[prefix_key] = keys
         if len(_PREFIX_KEYS) > PREFIX_KEYS_CACHE:
@@ -204,9 +217,31 @@ def _prefix_keys(prefix_key: str, provider: str, model: str, credential: str, to
     return keys
 
 
-def body_facts(provider: str, body: dict, model: str = "", credential: str = "") -> Facts:
-    """The request-side facts (the response fills in the rest)."""
+def body_facts(provider: str, body: dict, model: str = "", credential: str = "",
+               hmac_key: bytes | None = None, rendered: bool = False) -> Facts:
+    """The request-side facts (the response fills in the rest). hmac_key: the per-install key; with
+    it every digest made here (of a message, the tools and system prompt, a cache key, a salt) is
+    keyed, like the block hashes. rendered: the request is of a conversation that uses message
+    threads, whose assistant messages are digested as rendered."""
     f = Facts(provider=provider, model=model or str(body.get("model") or ""))
+    if provider == "gemini":
+        # Gemini's request (prefixwise.gemini): each tool definition, the system instruction's parts and
+        # `contents`. It has no cache markers and no cache key; an explicit cache is part of what a
+        # prefix is shared with, like a salt: a request on another cache could never share it.
+        tools, system, items = gemini_facts_view(body)
+        cache = gemini_field(body, "cachedContent")
+        f.continuation = bool(gemini_field(body, "continuationToken"))
+        if cache:
+            credential = f"{credential}:{_digest(str(cache).encode('utf-8', 'surrogatepass'), hmac_key, 12)}"
+        if tools or system:
+            f.prefix_key = _h([provider, f.model, credential, tools, system], hmac_key)
+            (f.prefix_key_canonical, f.prefix_key_masked, f.prefix_key_masked_time,
+             f.prefix_key_masked_id) = _prefix_keys(f.prefix_key, provider, f.model, credential, tools, system,
+                                                    hmac_key)
+        for m in items:
+            f.msgs.append(_h(m, hmac_key))
+            f.nothink.append(_h(m, hmac_key))
+        return f
     tools = body.get("tools") or []
     f.server_tools = any(isinstance(t, dict) and t.get("type") and t.get("type") != "custom"
                          and "input_schema" not in t for t in tools)
@@ -219,13 +254,14 @@ def body_facts(provider: str, body: dict, model: str = "", credential: str = "")
                        if isinstance(m, dict) and m.get("role") in ("system", "developer")), None)
     salt = body.get("cache_salt")
     if salt:  # vLLM and SGLang isolate caches by it: another salt could never have shared the prefix
-        credential = f"{credential}:{hashlib.sha256(str(salt).encode()).hexdigest()[:12]}"
+        salted = _digest(str(salt).encode("utf-8", "surrogatepass"), hmac_key, 12)
+        credential = f"{credential}:{salted}"
     if tools or system:
-        f.prefix_key = _h([provider, f.model, credential, _strip_markers(tools), _strip_markers(system)])
+        f.prefix_key = _h([provider, f.model, credential, _strip_markers(tools), _strip_markers(system)], hmac_key)
         (f.prefix_key_canonical, f.prefix_key_masked, f.prefix_key_masked_time,
-         f.prefix_key_masked_id) = _prefix_keys(f.prefix_key, provider, f.model, credential, tools, system)
+         f.prefix_key_masked_id) = _prefix_keys(f.prefix_key, provider, f.model, credential, tools, system, hmac_key)
     key = body.get("prompt_cache_key")  # only ever compared for equality: carried as a digest
-    f.cache_key = hashlib.sha256(str(key).encode()).hexdigest()[:32] if key else None
+    f.cache_key = cache_key_digest(key, hmac_key)
     controls: list = []
     _cache_controls(body, controls)
     f.all_1h = bool(controls) and all(c.get("ttl") == "1h" for c in controls)
@@ -259,12 +295,76 @@ def body_facts(provider: str, body: dict, model: str = "", credential: str = "")
             last_type = btype
             if isinstance(b, dict) and "cache_control" in b:
                 f.breakpoints.append(pos - 1)
-        f.msgs.append(_h(_strip_markers(m)))
-        f.nothink.append(_h([m.get("role"), m.get("type"), kept]))
+        if rendered and m.get("role") == "assistant":
+            # In a conversation that uses a message thread: as rendered (rendered_bytes), since the
+            # edge rebuilds replies in the API's key order and a client sends its copy in its own.
+            f.msgs.append(_digest(rendered_bytes(_strip_markers(m)), hmac_key, 16))
+            f.nothink.append(_digest(rendered_bytes([m.get("role"), m.get("type"), kept]), hmac_key, 16))
+        else:
+            f.msgs.append(_h(_strip_markers(m), hmac_key))
+            f.nothink.append(_h([m.get("role"), m.get("type"), kept], hmac_key))
     f.n_pos = pos
     if body.get("cache_control") and pos:  # automatic caching: the breakpoint is the last block
         f.breakpoints.append(pos - 1)
     return f
+
+
+def last_block_marked(f: Facts) -> bool:
+    """cache_control on the request's last block: the marked prefix is the whole prompt."""
+    return bool(f.breakpoints and f.n_pos and max(f.breakpoints) == f.n_pos - 1)
+
+
+TEXT_BYTES_PER_TOKEN = 16  # text and JSON run at 2 to 8 bytes a token; an image or a PDF at hundreds
+
+
+def marked_tokens(f: Facts, blocks, prompt_tokens: int) -> tuple[int, int] | None:
+    """(at least, at most): how many tokens this request's cache_control covered, that is everything
+    up to and including the block that carries its LAST marker, in Anthropic's order (tools, system,
+    conversation). Estimated as that part's share of the request's bytes (the fingerprints'
+    sizes) times its prompt tokens. The two numbers are equal where the bytes are known: a marker
+    on a tool, or on the last block of the system prompt. Elsewhere only bounds are: the system
+    prompt is one fingerprint and a message's content blocks are not sized one by one, so a marker
+    on an earlier system block covers between the tools alone and the tools with the whole system
+    prompt, and one inside the conversation between the tools and system prompt and the whole
+    request.
+
+    None, no estimate, with no marker, no usage, or a request whose bytes are not text's: over
+    TEXT_BYTES_PER_TOKEN bytes a token means images or documents (base64), whose size in bytes says
+    nothing about their tokens."""
+    if not f.breakpoints or not f.n_pos:
+        return None
+    last = max(f.breakpoints)
+    tools = [b.byte_length for b in blocks if b.role == "tools"]
+    system = sum(b.byte_length for b in blocks if b.role in ("system", "system_dynamic"))
+    conversation = sum(b.byte_length for b in blocks if b.role not in ("tools", "system", "system_dynamic"))
+    total = sum(tools) + system + conversation
+    if total <= 0 or total > TEXT_BYTES_PER_TOKEN * prompt_tokens:  # (no usage, 0 tokens, is no estimate either)
+        return None
+    if last < len(tools):
+        low = high = sum(tools[:last + 1])
+    elif last == f.sys_end - 1:
+        low = high = sum(tools) + system
+    elif last < f.sys_end:
+        low, high = sum(tools), sum(tools) + system
+    else:
+        low, high = sum(tools) + system, total
+    return int(prompt_tokens * low / total), int(prompt_tokens * high / total)
+
+
+def shared_breakpoint(prev: Facts | None, curr: Facts) -> bool:
+    """The compared turn marked a block inside (or at the end of) tools+system, and this request
+    marks the same block: what that turn cached up to its last such marker, this one could read."""
+    if prev is None or not prev.sys_end or prev.sys_end != curr.sys_end:
+        return False
+    inside = [b for b in prev.breakpoints if b < prev.sys_end]
+    return bool(inside) and max(inside) in curr.breakpoints
+
+
+def last_marker_shared(prev: Facts | None, curr: Facts) -> bool:
+    """This request's last cache_control is at a position the compared turn had marked too: what
+    that turn cached up to there is what a live cache would have served this request. (Positions
+    compare only where the prompt up to there is the same in both, which the caller has judged.)"""
+    return bool(prev is not None and curr.breakpoints and max(curr.breakpoints) in prev.breakpoints)
 
 
 def usage_facts(f: Facts, usage: dict, cache_write: int) -> Facts:
@@ -314,7 +414,12 @@ def detail_for(cause: str, prev: Facts | None, curr: Facts, *, prompt_tokens: in
             f"restored from the host or offload tier: {evicted_blocks} of the previous request's KV blocks had "
             f"been removed from GPU memory (KV events; the tier's own stores were seen), yet this request {read} "
             "without recomputing them")
-    gap = (curr.sent_at - prev.done_at) if prev is not None and curr.sent_at and prev.done_at else None
+    # The age of what the previous request left in the cache: since it was sent (a provider counts
+    # an entry's lifetime from the request that wrote or read it, so its generation time is part of
+    # the age), or since it ended when its send time is not known. Never before it ended.
+    age = None
+    if prev is not None and curr.sent_at and (prev.sent_at or prev.done_at):
+        age = max(0.0, curr.sent_at - min(prev.sent_at or prev.done_at, prev.done_at or prev.sent_at))
     anthropic = curr.provider == "anthropic"
 
     if cause == "none" and engine and prompt_served and prev is not None \
@@ -327,15 +432,16 @@ def detail_for(cause: str, prev: Facts | None, curr: Facts, *, prompt_tokens: in
             "history renders that output differently from how it was generated (a reasoning model's thinking is "
             "dropped) or the client did not resend it, and the turn after it is prefilled again each time")
 
-    if anthropic and prev is not None and cold and gap is not None and gap > 300 \
+    if anthropic and prev is not None and cold and age is not None and age > 300 \
             and cause in ("ttl_expired", "routing_miss", "unknown") \
             and prev.all_1h and not prev.server_tools and prev.write_5m > 0 and prev.write_1h == 0:
         why = (f"the previous request asked for a 1-hour cache on every breakpoint, but its write "
-               f"({prev.write_5m:,} tokens) was kept for 5 minutes, and {gap:.0f} s passed; this request {read}")
+               f"({prev.write_5m:,} tokens) was kept for 5 minutes, and this request was sent {age:.0f} s after "
+               f"it was; this request {read}")
         return (None if cause == "ttl_expired" else ("ttl_expired", True)), "ttl_shortened", why
 
     if anthropic and prev is not None and cold and cause in ("routing_miss", "unknown") \
-            and gap is not None and gap <= 300 and prev.cache_write > 0 and prev.breakpoints and curr.breakpoints \
+            and age is not None and age <= 300 and prev.cache_write > 0 and prev.breakpoints and curr.breakpoints \
             and prev.prefix_key == curr.prefix_key and prev.model == curr.model \
             and curr.msgs[:len(prev.msgs)] == prev.msgs:
         written = max(prev.breakpoints)
@@ -352,7 +458,9 @@ def detail_for(cause: str, prev: Facts | None, curr: Facts, *, prompt_tokens: in
             "the only change to earlier messages is removed thinking blocks; this model keeps them in context, "
             "so removing them changes the prompt")
 
-    if anthropic and curr.breakpoints and max(curr.breakpoints) == curr.n_pos - 1 and cached_tokens == 0 \
+    # (The classifier checks the same conditions on its snapshot, `_markers_ignored`, so that a
+    # turn whose markers were ignored is never said to have had a marked prefix below the minimum.)
+    if anthropic and last_block_marked(curr) and cached_tokens == 0 \
             and curr.cache_write == 0 and prompt_tokens >= MARKERS_MIN_PROMPT \
             and cause not in ("none", "below_min_prefix"):
         return None, "markers_ignored", (
@@ -370,16 +478,16 @@ def detail_for(cause: str, prev: Facts | None, curr: Facts, *, prompt_tokens: in
             and curr.shared_age <= SHARED_WINDOW and curr.shared_write_pos is not None \
             and any(0 <= b - curr.shared_write_pos < LOOKBACK_POSITIONS for b in curr.breakpoints):
         return None, "shared_prefix_not_reused", (
-            f"another session wrote a cache entry for the same model, tools and system prompt "
-            f"{curr.shared_age:.0f} s earlier, within reach of a breakpoint here, yet this request {read}")
+            f"another session's request, sent {curr.shared_age:.0f} s earlier, wrote a cache entry for the same "
+            f"model, tools and system prompt, within reach of a breakpoint here, yet this request {read}")
 
     if cold and cause == "first_write" and curr.volatile_shared_age is not None \
             and curr.volatile_shared_age <= SHARED_WINDOW and (curr.volatile_shared_wrote or not anthropic):
         what, fix = VOLATILE_START_WORDING.get(curr.volatile_shared_kind or "mixed", VOLATILE_START_WORDING["mixed"])
         return None, "volatile_prefix_at_start", (
             f"the first request of this session: {curr.volatile_shared_age:.0f} s earlier another session (a restart "
-            f"of this agent, or another user of the same prompt) completed a request with the same model, tools and "
-            f"system prompt except for {what} in the system prompt, so a value that changes per session kept this "
+            f"of this agent, or another user of the same prompt) sent a request, since answered, with the same model, "
+            f"tools and system prompt except for {what} in the system prompt, so a value that changes per session kept this "
             f"one from sharing that prefix; this request {read}. The prefix's size is not measured, so nothing is "
             f"counted as avoidable. Fix: {fix}")
 

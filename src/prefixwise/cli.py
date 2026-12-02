@@ -34,7 +34,12 @@ def _open_existing_ledger(args):
     if path != ":memory:" and not Path(path).exists():
         sys.exit(f"prefixwise: no ledger at {path} yet. Run an agent through Prefixwise first: "
                  f"`prefixwise run -- <your agent>` (or `prefixwise serve`), or pass --ledger")
-    return Ledger(path)
+    import sqlite3
+    try:
+        return Ledger(path)
+    except sqlite3.Error as exc:  # a text file, a directory, a ledger that cannot be read or is cut short
+        sys.exit(f"prefixwise: cannot open {path} as a ledger ({exc}). --ledger takes the SQLite file a "
+                 "Prefixwise proxy or import wrote.")
 
 
 def _fmt_int(n) -> str:
@@ -109,14 +114,47 @@ def _pass_headers(args) -> None:
         os.environ["PREFIXWISE_PASS_HEADERS"] = ",".join(old + names)
 
 
+def _listen_error(exc: Exception, host: str, port: int) -> str:
+    """What to do about a port that cannot be bound, instead of the bare OS error."""
+    import errno
+    if isinstance(exc, OverflowError):
+        return f"--port must be between 0 and 65535, got {port}"
+    if isinstance(exc, OSError) and exc.errno == errno.EADDRINUSE:
+        return f"port {port} on {host} is already in use: pass another --port (0 picks a free one)"
+    return str(exc)
+
+
+def _listen_local(proxy, port: int):
+    """The proxy's server on 127.0.0.1 for `run` and `check`; a busy or bad port ends with a message."""
+    from .proxy import PrefixwiseHTTPServer, make_handler
+    try:
+        return PrefixwiseHTTPServer(("127.0.0.1", port), make_handler(proxy))
+    except (OSError, OverflowError) as exc:
+        sys.exit(f"prefixwise: {_listen_error(exc, '127.0.0.1', port)}")
+
+
 def cmd_serve(args) -> int:
     from .proxy import serve
 
     _pass_headers(args)
 
     ledger = args.ledger or os.environ.get("PREFIXWISE_LEDGER_PATH") or DEFAULT_LEDGER
-    engine, kv_events, lines = _detect_engine(args.upstream or os.environ.get("PREFIXWISE_UPSTREAM_URL"), args.engine,
-                                              args.kv_events, args.full_attention, mock=bool(args.mock))
+    upstream = (args.upstream or os.environ.get("PREFIXWISE_UPSTREAM_URL") or "").strip()
+    # Mock is decided once, as the proxy decides it, so nothing below contacts an upstream that will
+    # not be used: the engine probe would send it the API key.
+    mock = bool(args.mock) or os.environ.get("PREFIXWISE_MOCK_UPSTREAM") == "1" or not upstream
+    from .pricing import AZURE_SETTING, PriceTable, parse_azure_deployments
+    try:  # refused before anything is contacted
+        parse_azure_deployments(os.environ.get(AZURE_SETTING), prices=PriceTable.load(args.prices))
+    except ValueError as exc:
+        sys.exit(f"prefixwise: {exc}")
+    if not mock:
+        from .proxy import checked_upstream
+        try:  # before the probe: a URL nothing could be sent to is refused, not tried
+            upstream = checked_upstream(upstream, "--upstream" if args.upstream else "PREFIXWISE_UPSTREAM_URL")
+        except ValueError as exc:
+            sys.exit(f"prefixwise: {exc}")
+    engine, kv_events, lines = _detect_engine(upstream, args.engine, args.kv_events, args.full_attention, mock=mock)
     for line in lines:
         print(line, file=sys.stderr, flush=True)
     try:
@@ -125,8 +163,8 @@ def cmd_serve(args) -> int:
               fixes=_fixes(args), allow_unauthenticated=args.allow_unauthenticated,
               prices=args.prices, engine=engine, kv_events=kv_events,
               full_attention=args.full_attention, otel=args.otel, collector_url=args.collector, sinks=args.sink)
-    except (ValueError, OSError) as exc:  # unknown --fix, --engine, --otel or --sink value
-        sys.exit(f"prefixwise: {exc}")
+    except (ValueError, OSError, OverflowError) as exc:  # unknown --fix, --engine, --otel, --sink; a bad port
+        sys.exit(f"prefixwise: {_listen_error(exc, args.host, args.port)}")
     return 0
 
 
@@ -138,8 +176,8 @@ def cmd_collect(args) -> int:
         serve(host=args.host, port=args.port, ledger_path=ledger, prices=args.prices,
               allow_unauthenticated=args.allow_unauthenticated, otel="", collect_only=True,
               log_url=args.log, log_partitions=args.partitions, sinks=args.sink)
-    except (ValueError, ImportError, OSError) as exc:  # bad --partitions or --sink, or redis-py missing
-        sys.exit(f"prefixwise: {exc}")
+    except (ValueError, ImportError, OSError, OverflowError) as exc:  # bad --partitions, --sink or port; no redis-py
+        sys.exit(f"prefixwise: {_listen_error(exc, args.host, args.port)}")
     except Exception as exc:  # noqa: BLE001 - an unreachable or refusing Redis
         if type(exc).__module__.startswith("redis"):
             sys.exit(f"prefixwise: the record log is not reachable ({type(exc).__name__}: {exc})")
@@ -290,6 +328,13 @@ def cmd_report(args) -> int:
     if args.json:
         print(json.dumps({"findings": found, "summary": summary, "by": args.by, "rows": rows}, indent=2))
         return 0
+    if since is not None and not (found["summary"]["requests"] or found["summary"]["requests_failed"]):
+        everything = findings(led, prices=table)["summary"]
+        older = (everything["requests"] or 0) + (everything["requests_failed"] or 0)  # both None on an empty ledger
+        if older:  # the filter emptied it: "nothing recorded yet" would be wrong
+            print(f"No requests since {args.since}. The ledger holds {older:,} older "
+                  f"request{'' if older == 1 else 's'}: widen or drop --since to see them.")
+            return 0
     if args.share:
         print(render_share(found, args.since))
         return 0
@@ -317,6 +362,8 @@ def cmd_report(args) -> int:
         print(f"Avoidable cost      {_fmt_usd(summary['avoidable_cost'])}")
         cpst = summary["cost_per_successful_task"]
         print(f"Cost per successful task  {_fmt_usd(cpst) if cpst is not None else '- (needs task outcomes, all requests priced)'}")
+    elif n and not summary.get("prompt_tokens"):
+        print("Cost                - (no response reported usage)")
     elif n:
         print("Cost                - (no request's model is in the price table; see `prefixwise prices`)")
     if not rows:
@@ -439,7 +486,9 @@ def cmd_prices(args) -> int:
     print(_table(rows, ["model", "provider", "input", "cache read", "cache write", "write 1h", "output",
                         "tiered", "valid until"]))
     print("\ncache write: Anthropic's 5-minute write, OpenAI's 30-minute write (the defaults).")
-    print("\nModels not listed are unpriced: their cost shows as '-', never estimated. Add rates with\n"
+    print("\nA model not listed has no cost ('-'). Two kinds of id are priced at a listed model's rate: a Claude\n"
+          "id newer than the table (the nearest version of its family) and an OpenAI dated snapshot (its alias).\n"
+          "The report names a request's model when it is one of these. Add exact rates with\n"
           "PREFIXWISE_PRICES=/path/prices.json (same format as the built-in table; see `--json`).")
     return 0
 
@@ -449,9 +498,8 @@ def _rate(v) -> str:
 
 
 def cmd_task(args) -> int:
-    from .ledger import Ledger
-
-    Ledger(_ledger_path(args)).set_task_outcome(args.task_id, args.outcome == "success")
+    led = _open_existing_ledger(args)  # an outcome is for a task the ledger holds: never make a ledger for it
+    led.set_task_outcome(args.task_id, args.outcome == "success")
     print(f"task {args.task_id}: {args.outcome}")
     return 0
 
@@ -465,15 +513,13 @@ def _duration_seconds(text: str) -> float:
 
 
 def cmd_prune(args) -> int:
-    from .ledger import Ledger
-
     try:
         seconds = _duration_seconds(args.older_than)
     except ValueError:
         print(f"prefixwise: --older-than takes a duration like 30d, 12h or 90 (days), not {args.older_than!r}",
               file=sys.stderr)
         return 2
-    n = Ledger(_ledger_path(args)).prune(seconds, undated=args.include_undated)
+    n = _open_existing_ledger(args).prune(seconds, undated=args.include_undated)
     print(f"deleted {n} ledger entries older than {args.older_than}")
     return 0
 
@@ -544,10 +590,17 @@ def cmd_run(args) -> int:
         return 2
     # Where the agent would have gone: its own base URLs if set (a gateway), kept exactly
     # as given, else the providers. OPENAI_BASE_URL includes the API version path.
-    anthropic = (os.environ.get("ANTHROPIC_BASE_URL") or "https://api.anthropic.com").rstrip("/")
-    openai = (os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
+    anthropic = (os.environ.get("ANTHROPIC_BASE_URL") or "").strip().rstrip("/") or "https://api.anthropic.com"
+    openai = (os.environ.get("OPENAI_BASE_URL") or "").strip().rstrip("/") or "https://api.openai.com/v1"
+    mock = bool(args.mock) or os.environ.get("PREFIXWISE_MOCK_UPSTREAM") == "1"
     for name, url in (("ANTHROPIC_BASE_URL", anthropic), ("OPENAI_BASE_URL", openai)):
-        if not args.mock and _is_prefixwise(url):
+        if not mock:
+            from .proxy import checked_upstream
+            try:  # the agent's own base URL, checked before anything is sent to it
+                checked_upstream(url, name)
+            except ValueError as exc:
+                sys.exit(f"prefixwise: {exc}. Unset {name} to use the provider's own URL.")
+        if not mock and _is_prefixwise(url):
             print(f"prefixwise: {name} already points at a Prefixwise proxy ({_show_url(url)}). Unset it, "
                   "or use that proxy directly; chaining two would count every request twice.", file=sys.stderr)
             return 2
@@ -558,7 +611,7 @@ def cmd_run(args) -> int:
     # engine; traffic to another host through the same proxy is not judged as the engine's. Live:
     # without the join, an agent's miss against vLLM was `unknown` where the events would have named it.
     engine, kv_events, served = args.engine if args.engine != "none" else None, None, None
-    if not args.mock and args.engine != "none":
+    if not mock and args.engine != "none":
         for name, url in (("openai", openai), ("anthropic", anthropic)):
             found, kv_events, lines = _detect_engine(url, args.engine, None, args.full_attention)
             for line in lines:
@@ -568,8 +621,8 @@ def cmd_run(args) -> int:
                 served = {n for n, u in (("openai", openai), ("anthropic", anthropic)) if _host_of(u) == _host_of(url)}
                 break
     try:
-        proxy = PrefixwiseProxy(ledger_path=ledger, mock=True if args.mock else None, fixes=_fixes(args),
-                                upstreams=None if args.mock else {"anthropic": anthropic, "openai": openai},
+        proxy = PrefixwiseProxy(ledger_path=ledger, mock=True if mock else None, fixes=_fixes(args),
+                                upstreams=None if mock else {"anthropic": anthropic, "openai": openai},
                                 otel=args.otel, engine=engine, kv_events=kv_events, full_attention=args.full_attention)
     except ValueError as exc:
         sys.exit(f"prefixwise: {exc}")
@@ -581,7 +634,8 @@ def cmd_run(args) -> int:
     proxy.versioned = {"openai"}
     proxy.api_key = None  # the agent's own keys pass through; never replace them here
     proxy.default_session = f"run-{time.strftime('%Y%m%d-%H%M%S')}"
-    server = PrefixwiseHTTPServer(("127.0.0.1", args.port), make_handler(proxy))
+    proxy.default_session_shared = False  # the run's own session: one agent run, not a pool of conversations
+    server = _listen_local(proxy, args.port)
     base = f"http://127.0.0.1:{server.server_address[1]}"
     threading.Thread(target=server.serve_forever, daemon=True).start()
     env = {**os.environ, "ANTHROPIC_BASE_URL": base, "OPENAI_BASE_URL": base + "/v1", "PREFIXWISE_URL": base}
@@ -593,7 +647,7 @@ def cmd_run(args) -> int:
             server.server_close()
             return 2
         cmd = [cmd[0], *_codex_args(base), *cmd[1:]]
-    upstream = "mock" if args.mock else f"anthropic -> {_show_url(anthropic)}, openai -> {_show_url(openai)}"
+    upstream = "mock" if mock else f"anthropic -> {_show_url(anthropic)}, openai -> {_show_url(openai)}"
     print(f"prefixwise: proxy on {base} ({upstream}); ledger {ledger}", file=sys.stderr, flush=True)
     start = time.time()
     try:
@@ -635,10 +689,18 @@ def cmd_run(args) -> int:
     found = findings(proxy.ledger, since=start, prices=proxy.prices)
     print("\n-- prefixwise: this run --", file=sys.stderr)
     if not (found["summary"]["requests"] or found["summary"]["requests_failed"]):
-        print(f"No requests reached Prefixwise. Does {cmd[0]} read ANTHROPIC_BASE_URL or OPENAI_BASE_URL? "
-              "If not, set its base URL to the proxy by hand (see the README).", file=sys.stderr)
+        if child is None:
+            print("No requests reached Prefixwise: the command did not start.", file=sys.stderr)
+        else:
+            # Which of the two it was cannot be told from here: say both, and what was set.
+            print("No requests reached Prefixwise"
+                  + (f", and {cmd[0]} exited {code}. If it stopped before its first model call, its own output "
+                     "says why. If it did make calls, they" if code else f". If {cmd[0]} made model calls, they")
+                  + f" went somewhere else: it was started with ANTHROPIC_BASE_URL={base} and "
+                  f"OPENAI_BASE_URL={base}/v1, and an agent that does not read those needs its base URL set to "
+                  "one of them in its own settings.", file=sys.stderr)
     else:
-        if args.mock:
+        if mock:
             print("(mock: synthetic responses and usage, so the numbers below are illustrative)", file=sys.stderr)
         print(render(found, command="run"), file=sys.stderr)
         print(f"All runs: prefixwise report --ledger {ledger}", file=sys.stderr)
@@ -669,7 +731,7 @@ def cmd_check(args) -> int:
     cmd = args.agent_command[1:] if args.agent_command[:1] == ["--"] else args.agent_command
     if bool(cmd) == bool(args.bodies):
         print("usage: prefixwise check [options] -- <command that runs the agent's scenarios>\n"
-              "       prefixwise check [options] --bodies FILE...   (saved request bodies, explain's format)",
+              "       prefixwise check [options] --bodies FILE...   (saved request bodies; each file is one scenario)",
               file=sys.stderr)
         return 2
 
@@ -679,7 +741,7 @@ def cmd_check(args) -> int:
         except (OSError, ValueError) as exc:
             print(f"prefixwise: {exc}", file=sys.stderr)
             return 2
-        rep = check.judge(rows, fail_on, allow, mock=False)
+        rep = check.judge(rows, fail_on, allow, mock=False, allow_empty=args.allow_empty)
         check.project(rep, baseline, prices)
         return _emit_check(rep, args)
 
@@ -693,7 +755,9 @@ def cmd_check(args) -> int:
     watch = check.VolatileWatch()
     try:
         # fixes=(): the gate judges the agent as it is, whatever PREFIXWISE_FIXES says in this shell
-        proxy = PrefixwiseProxy(ledger_path=ledger, mock=True, upstreams=None, otel="", fixes=())
+        # (and no Azure setting: the gate's mock has no Azure upstream to price)
+        proxy = PrefixwiseProxy(ledger_path=ledger, mock=True, upstreams=None, otel="", fixes=(),
+                                azure_deployments="")
     except ValueError as exc:
         print(f"prefixwise: {exc}", file=sys.stderr)
         return 2
@@ -704,7 +768,7 @@ def cmd_check(args) -> int:
     proxy.mock_tool_calls = True
     proxy.mock_first_turn_delay = max(0.0, args.first_turn_delay)
     proxy.request_observer = watch
-    server = PrefixwiseHTTPServer(("127.0.0.1", args.port), make_handler(proxy))
+    server = _listen_local(proxy, args.port)
     base = f"http://127.0.0.1:{server.server_address[1]}"
     threading.Thread(target=server.serve_forever, daemon=True).start()
     env = {**os.environ, "ANTHROPIC_BASE_URL": base, "OPENAI_BASE_URL": base + "/v1", "PREFIXWISE_URL": base,
@@ -734,7 +798,8 @@ def cmd_check(args) -> int:
         server.server_close()
         code = 128 - code if code < 0 else code
         rows = check.rows_since(proxy.ledger, start)
-        rep = check.judge(rows, fail_on, allow, mock=True)
+        rep = check.judge(rows, fail_on, allow, mock=True, allow_empty=args.allow_empty,
+                          reached=proxy.posts_seen)
         rep.agent_exit = code
         rep.warnings = watch.warnings(rep) + rep.warnings
         check.project(rep, baseline, prices)
@@ -777,22 +842,33 @@ def cmd_export(args) -> int:
             return 2
         base = baseline_from_ledger(led, since)
         out = args.output or BASELINE_FILE
-        with open(out, "w") as fh:
-            json.dump(base, fh, indent=2)
-            fh.write("\n")
+        try:
+            with open(out, "w") as fh:
+                json.dump(base, fh, indent=2)
+                fh.write("\n")
+        except OSError as exc:
+            print(f"prefixwise: cannot write {out}: {exc.strerror or exc}", file=sys.stderr)
+            return 2
         models = ", ".join(f"{m} ({v['eligible_turns_per_month']:,.0f} eligible turns/month)"
                            for m, v in base["models"].items()) or "no turns"
         print(f"wrote {out}: {base['window_days']:g} days of ledger scaled to a month; {models}", file=sys.stderr)
         return 0
     try:
         since = api._time(args.since, "--since")
+        bad = [f for f in args.where if "=" not in f]
+        if bad:
+            raise ValueError(f"--where takes FIELD=VALUE (for example --where cause=ttl_expired), not {bad[0]!r}")
         filters = dict(f.split("=", 1) for f in args.where)
         where, params = metrics._where(filters, since, None)
     except (ValueError, api.ApiError) as exc:
         print(f"prefixwise: {exc}", file=sys.stderr)
         return 2
     if args.output:  # owner-only, like the ledger itself
-        out = os.fdopen(os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", newline="")
+        try:
+            out = os.fdopen(os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", newline="")
+        except OSError as exc:
+            print(f"prefixwise: cannot write {args.output}: {exc.strerror or exc}", file=sys.stderr)
+            return 2
     else:
         out = sys.stdout
     with led.reader() as conn:
@@ -835,9 +911,13 @@ def cmd_import(args) -> int:
     # (the proxy cannot know the log's response ids, so one request would count twice).
     path = args.ledger or f"prefixwise-{args.source}.db"
     if gateway:
-        if not args.path or not os.path.exists(os.path.expanduser(args.path)):
+        if not args.path:
             print("prefixwise: import gateway needs --path: a JSON Lines request log, or a folder of them "
                   "(one request per line: its body, the response with usage, and when it started)", file=sys.stderr)
+            return 1
+        if not os.path.exists(os.path.expanduser(args.path)):
+            print(f"prefixwise: no file or folder at {args.path} (--path takes a JSON Lines request log, or a "
+                  "folder of them)", file=sys.stderr)
             return 1
         stats = _import_gateway(os.path.expanduser(args.path), path, args, since)
         if stats is None:
@@ -855,6 +935,10 @@ def cmd_import(args) -> int:
         return 0
     if stats["unreadable"]:
         print(f"prefixwise: skipped {stats['unreadable']} unreadable log file(s)", file=sys.stderr)
+    if stats.get("older_verdicts"):
+        print(f"prefixwise: {stats['older_verdicts']:,} requests in {path} were classified by an earlier version of "
+              "the rules; their verdicts are kept as they were. To classify them again, import into a new ledger "
+              "(--ledger new.db).", file=sys.stderr)
     if not stats["imported"]:
         if not stats["in_window"]:
             print(f"No requests in the {stats['logs']} logs" + (f" since {args.since}." if args.since else "."))
@@ -864,7 +948,10 @@ def cmd_import(args) -> int:
     day = lambda t: time.strftime("%Y-%m-%d", time.localtime(t))  # noqa: E731
     span = day(stats["first"]) if day(stats["first"]) == day(stats["last"]) else \
         f"{day(stats['first'])} to {day(stats['last'])}"
-    print(f"Imported {stats['imported']:,} requests from {stats['logs']} {name} log{'' if gateway else 's'} ({span})"
+    logs = stats["logs"]
+    source = (("a gateway log" if logs == 1 else f"{logs:,} gateway logs") if gateway
+              else f"{logs:,} {name} log{'' if logs == 1 else 's'}")
+    print(f"Imported {stats['imported']:,} requests from {source} ({span})"
           + (f"; {stats['skipped_known']:,} were already in {path}" if stats["skipped_known"] else "")
           + (f"; {stats['duplicates']:,} logged twice were counted once" if stats["duplicates"] else "") + ".\n")
     window = {"since": stats["first"], "until": stats["last"] + 1}
@@ -882,7 +969,8 @@ def cmd_import(args) -> int:
             print(f"  {r['agent']:<30} {r['requests']:>6,} requests  {hit:>4} from cache  {cost:>10}")
     with led.reader() as conn:
         unpriced = [m for (m,) in conn.execute(
-            "SELECT DISTINCT model FROM entries WHERE cost IS NULL AND recorded_at BETWEEN ? AND ? ORDER BY model",
+            "SELECT DISTINCT model FROM entries WHERE cost IS NULL AND prompt_tokens > 0 "
+            "AND recorded_at BETWEEN ? AND ? ORDER BY model",
             (window["since"], window["until"]))]
     if unpriced:
         print(f"\nNo prices for {', '.join(unpriced)}: add rates with PREFIXWISE_PRICES (see `prefixwise prices`).")
@@ -896,15 +984,19 @@ def cmd_import(args) -> int:
               "between requests, not the prompt itself, so causes are inferred and a miss the log cannot explain is "
               "`unknown`. Dollars are API prices: on a subscription (Claude Pro/Max, ChatGPT plans) they show what the "
               "usage is worth, not what you paid.")
-    print(f"\nLedger: {path}  (prefixwise report --ledger {path} --detail, or prefixwise serve to browse /api/v1)")
+    print(f"\nLedger: {path}. The import keeps its own ledger, so read it with --ledger:\n"
+          f"  prefixwise report --ledger {path} --detail\n"
+          f"  prefixwise report --ledger {path} --session latest")
     return 0
 
 
 def _import_gateway(log_path: str, ledger_path: str, args, since: float | None) -> dict | None:
     """Read a gateway's JSON Lines request log and replay it into the ledger (prefixwise.gateway_import)."""
-    from .gateway_import import ended, read_log, replay
+    from .gateway_import import ended, read_log_counts, replay
 
-    entries, bad = read_log(log_path)
+    entries, bad, repeated = read_log_counts(log_path)
+    # A repeat is in the window when the request it repeats is.
+    dups = sum(1 for i in repeated if since is None or ended(entries[i]) >= since)
     # The window holds the requests that ended at or after --since: a request is recorded when it ends.
     in_window = [e for e in entries if since is None or ended(e) >= since]
     if not in_window:
@@ -938,7 +1030,7 @@ def _import_gateway(log_path: str, ledger_path: str, args, since: float | None) 
     if bad:
         print(f"prefixwise: skipped {bad} line(s) without a request body, a response or a start time", file=sys.stderr)
     return {"logs": 1, "imported": st["imported"], "in_window": len(entries), "skipped_known": 0,
-            "duplicates": 0, "unreadable": 0, "first": max(st["first"] or entries[0]["start"], since or 0),  # the window, not before it
+            "duplicates": dups, "unreadable": 0, "first": max(st["first"] or entries[0]["start"], since or 0),  # the window, not before it
             "last": st["last"] or entries[-1]["end"], "failed": st["failed"]}
 
 
@@ -979,12 +1071,17 @@ def cmd_explain(args) -> int:
     try:
         if len(args.files) == 2:
             prev, curr = (load_turns(f) for f in args.files)
+            for name, held in zip(args.files, (prev, curr)):
+                if not held:
+                    sys.exit(f"prefixwise: {name} holds no request")
             if len(prev) != 1 or len(curr) != 1:
                 sys.exit("prefixwise: with two files, each must hold exactly one request")
             results = [explain_pair(prev[0], curr[0], provider, diff=args.diff)]
             labels = [f"{args.files[0]} -> {args.files[1]}"]
         elif len(args.files) == 1:
             turns = load_turns(args.files[0])
+            if not turns:
+                sys.exit(f"prefixwise: {args.files[0]} holds no request")
             results = explain_session(turns, provider, diff=args.diff)
             labels = [f"turn {i + 1} ({t.session_id})" for i, t in enumerate(turns)]
         else:
@@ -1012,15 +1109,23 @@ def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="prefixwise",
                                  description="Name why prompt caches miss, and price the miss.")
     ap.add_argument("--version", action="version", version=f"prefixwise {__version__}")
-    sub = ap.add_subparsers(dest="command")
+    sub = ap.add_subparsers(dest="command", title="commands", metavar="<command>")
+
+    # `prefixwise demo` parses its own flags (prefixwise.demo); this entry puts it in the list.
+    sub.add_parser("demo", add_help=False,
+                   help="start here: break the cache three ways and fix it, on a built-in mock (no key, no "
+                        "network; about five seconds)")
 
     def ledger_opt(p):
         p.add_argument("--ledger", help=f"SQLite ledger file (default: $PREFIXWISE_LEDGER_PATH or ./{DEFAULT_LEDGER})")
 
     p = sub.add_parser("collect", help="run a collector: one ledger for several edges (prefixwise serve "
                                         "--collector URL, or PREFIXWISE_COLLECTOR for wrap and LiteLLM)")
-    p.add_argument("--host", default=os.environ.get("PREFIXWISE_HOST", "127.0.0.1"))
-    p.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8081")))
+    p.add_argument("--host", default=os.environ.get("PREFIXWISE_HOST", "127.0.0.1"),
+                   help="address to listen on (default: $PREFIXWISE_HOST or 127.0.0.1; beyond localhost it needs "
+                        "a token, see --allow-unauthenticated)")
+    p.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8081")),
+                   help="port to listen on (default: $PORT or 8081)")
     p.add_argument("--prices", metavar="FILE", help="extra or overriding rates (default: $PREFIXWISE_PRICES)")
     p.add_argument("--allow-unauthenticated", action="store_true",
                    help="listen beyond localhost without PREFIXWISE_AUTH_TOKEN (anyone who reaches the port "
@@ -1038,8 +1143,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_collect)
 
     p = sub.add_parser("serve", help="run the proxy")
-    p.add_argument("--host", default=os.environ.get("PREFIXWISE_HOST", "127.0.0.1"))
-    p.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8080")))
+    p.add_argument("--host", default=os.environ.get("PREFIXWISE_HOST", "127.0.0.1"),
+                   help="address to listen on (default: $PREFIXWISE_HOST or 127.0.0.1). Beyond localhost, set "
+                        "PREFIXWISE_AUTH_TOKEN: without one, anyone who can reach the port can use the proxy and "
+                        "read the ledger (it starts with a warning; with PREFIXWISE_API_KEY set it refuses, see "
+                        "--allow-unauthenticated)")
+    p.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8080")),
+                   help="port to listen on (default: $PORT or 8080)")
     p.add_argument("--upstream", help="upstream base URL, e.g. https://api.openai.com "
                                       "(default: $PREFIXWISE_UPSTREAM_URL; none = mock mode). "
                                       "API key: $PREFIXWISE_API_KEY, or the client's own auth header.")
@@ -1052,7 +1162,8 @@ def build_parser() -> argparse.ArgumentParser:
                         "(anyone who reaches the port can spend the key)")
     p.add_argument("--fix", action="append", metavar="NAME",
                    help="apply a fix to every request before forwarding (repeatable). "
-                        "Available: canonical_tools, auto_breakpoints (Anthropic); both proven. Default: $PREFIXWISE_FIXES or none")
+                        "Available: canonical_tools, auto_breakpoints (Anthropic), both proven; cache_key (OpenAI: a "
+                        "prompt_cache_key per conversation), recommended. Default: $PREFIXWISE_FIXES or none")
     p.add_argument("--optimize", action="store_true",
                    help="apply every proven fix (today: canonical_tools and, on Anthropic, auto_breakpoints), plus any --fix named")
     p.add_argument("--collector", metavar="URL",
@@ -1092,8 +1203,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--by", default=None, choices=["cause", "session_id", "agent_id", "model",
                                                   "provider", "task_id"],
                    help="print the per-group table, grouped by this (implies --detail)")
-    p.add_argument("--limit", type=int, default=20)
-    p.add_argument("--json", action="store_true")
+    p.add_argument("--limit", type=int, default=20, help="rows in the --by breakdown (default 20)")
+    p.add_argument("--json", action="store_true", help="the report as JSON on stdout")
     ledger_opt(p)
     p.add_argument("--since", metavar="WHEN", help="only requests since then: unix seconds or 24h, 7d, ...")
     p.add_argument("--detail", action="store_true", help="also print totals and the per-group table")
@@ -1111,19 +1222,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("prices", help="the dated price table used for dollar costs")
     p.add_argument("--prices", metavar="FILE", help="also load this rates file (default: $PREFIXWISE_PRICES)")
-    p.add_argument("--json", action="store_true")
+    p.add_argument("--json", action="store_true", help="as JSON on stdout")
     p.set_defaults(func=cmd_prices)
 
     p = sub.add_parser("fixes", help="fixes ranked by the tokens they would save, from your ledger")
-    p.add_argument("--json", action="store_true")
+    p.add_argument("--json", action="store_true", help="as JSON on stdout")
     ledger_opt(p)
     p.set_defaults(func=cmd_fixes)
 
     p = sub.add_parser("task", help="record a task outcome")
-    p.add_argument("task_id")
+    p.add_argument("task_id", help="the task's id, as sent in X-Prefixwise-Task-Id")
     g = p.add_mutually_exclusive_group(required=True)
-    g.add_argument("--success", dest="outcome", action="store_const", const="success")
-    g.add_argument("--failure", dest="outcome", action="store_const", const="failure")
+    g.add_argument("--success", dest="outcome", action="store_const", const="success", help="the task succeeded")
+    g.add_argument("--failure", dest="outcome", action="store_const", const="failure", help="the task failed")
     ledger_opt(p)
     p.set_defaults(func=cmd_task)
 
@@ -1142,7 +1253,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--full-attention", action="store_true", default=None,
                    help="SGLang: the model has no sliding-window or Mamba layers (lets its KV events rule an eviction out)")
     p.add_argument("--fix", action="append", metavar="NAME",
-                   help="apply a fix (repeatable): canonical_tools, auto_breakpoints (Anthropic); both proven")
+                   help="apply a fix (repeatable): canonical_tools, auto_breakpoints (Anthropic), both proven; "
+                        "cache_key (OpenAI), recommended")
     p.add_argument("--optimize", action="store_true", help="apply every proven fix (today: canonical_tools and, on Anthropic, auto_breakpoints)")
     ledger_opt(p)
     p.add_argument("--otel", action="store_const", const="genai", default=None,
@@ -1171,10 +1283,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help=f"production baseline from `prefixwise export --baseline`, for the monthly projection "
                         f"(default: ./{BASELINE_FILE} when present; else tokens only)")
     p.add_argument("--bodies", nargs="+", metavar="FILE",
-                   help="judge saved request bodies instead of running a command (prefixwise explain's format)")
+                   help="judge saved request bodies instead of running a command. Each file is one scenario: a "
+                        "JSON Lines file of its turns, in the record format prefixwise explain reads")
     p.add_argument("--first-turn-delay", type=float, default=DEFAULT_FIRST_TURN_DELAY, metavar="SECONDS",
                    help="hold each conversation's first mock response, so a per-second timestamp in the prompt "
                         f"changes before the second turn (default {DEFAULT_FIRST_TURN_DELAY}; 0 = off)")
+    p.add_argument("--allow-empty", action="store_true",
+                   help="pass a run in which no request got a verdict (default: exit 1, since nothing was checked)")
     p.add_argument("--port", type=int, default=0, help="mock proxy port (default: any free port)")
     p.add_argument("--prices", metavar="FILE", help="price table for the projection (default: built in)")
     p.add_argument("--json", action="store_true", help="the report as JSON on stdout")
@@ -1187,7 +1302,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--baseline", action="store_true",
                    help=f"instead: write ./{BASELINE_FILE} for `prefixwise check` (per model: turns per month, "
                         "eligible turns per month, mean reusable prefix tokens; counts only, no ids or text)")
-    p.add_argument("--format", choices=["jsonl", "csv"], default="jsonl")
+    p.add_argument("--format", choices=["jsonl", "csv"], default="jsonl", help="default: jsonl")
     p.add_argument("--since", metavar="WHEN", help="unix seconds, or a duration back from now: 24h, 7d")
     p.add_argument("--where", action="append", default=[], metavar="FIELD=VALUE",
                    help="filter (repeatable): cause, session, agent, model, provider, task, api, error")
@@ -1222,7 +1337,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("request", help="show one request's ledger entry")
     p.add_argument("request_id", help="the X-Prefixwise-Request-Id response header")
-    p.add_argument("--json", action="store_true")
+    p.add_argument("--json", action="store_true", help="as JSON on stdout")
     ledger_opt(p)
     p.set_defaults(func=cmd_request)
 
@@ -1230,9 +1345,12 @@ def build_parser() -> argparse.ArgumentParser:
                        description="Explain cache misses offline. Give two request files (JSON), "
                                    "or one session file: a JSON array or JSONL of request bodies, "
                                    'or of {"request": body, "usage": {...}} records.')
-    p.add_argument("files", nargs="+")
-    p.add_argument("--provider", default="auto", choices=["auto", "openai", "anthropic", "vllm"])
-    p.add_argument("--json", action="store_true")
+    p.add_argument("files", nargs="+",
+                   help="two request bodies (JSON), or one session: a JSON Lines file or JSON array of request "
+                        'bodies or {"request": ..., "usage": ...} records, in order')
+    p.add_argument("--provider", default="auto", choices=["auto", "openai", "anthropic", "vllm"],
+                   help="whose request format and prefix order (default: told from the body)")
+    p.add_argument("--json", action="store_true", help="the explanations as JSON on stdout")
     p.add_argument("--diff", action="store_true",
                    help="also print the first differing block before and after, as fingerprinted (cache markers "
                         "removed), from the files given: the hashes say where it changed, this says what. Read from "
@@ -1240,10 +1358,31 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--fail-on-waste", action="store_true",
                    help="exit 2 if any turn is classified as waste (for CI gates on prompt changes)")
     p.set_defaults(func=cmd_explain)
+    _order_commands(sub)
     return ap
 
 
+# The order `prefixwise --help` lists the commands in: what a new user reaches for first, the
+# collector (for a fleet) last. A command missing from here keeps its place after these.
+COMMAND_ORDER = ("demo", "run", "import", "serve", "report", "fixes", "check", "explain", "prices", "request",
+                 "export", "task", "prune", "collect")
+
+
+def _order_commands(sub) -> None:
+    rows = getattr(sub, "_choices_actions", None)   # argparse keeps the help rows here; no public way to sort
+    if not isinstance(rows, list):
+        return
+    for row in rows:  # `prefixwise <command> --help` opens with the command's one line from the list
+        parser = sub.choices.get(getattr(row, "dest", ""))
+        if parser is not None and not parser.description and row.help:
+            parser.description = row.help[0].upper() + row.help[1:] + ("" if row.help.endswith(".") else ".")
+    rank = {name: i for i, name in enumerate(COMMAND_ORDER)}
+    rows.sort(key=lambda row: rank.get(getattr(row, "dest", ""), len(rank)))
+
+
 GETTING_STARTED = """Prefixwise names why each LLM request missed the prompt cache, and what it cost.
+
+  prefixwise demo                       see it work: no key, no network, about five seconds
 
   prefixwise run -- <your agent>        run an agent through it, get a report when it exits
   prefixwise report --session latest    that session, turn by turn
@@ -1256,7 +1395,16 @@ All commands: prefixwise --help"""
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["demo"]:
+        from prefixwise import demo
+        return demo.run(argv[1:])
     parser = build_parser()
+    if argv[:1] == ["help"]:  # `prefixwise help` and `prefixwise help <command>`
+        if argv[1:2] == ["demo"]:
+            from prefixwise import demo
+            return demo.run(["--help"])
+        argv = [*argv[1:2], "--help"]
     args = parser.parse_args(argv)
     if getattr(args, "func", None) is None:
         print(GETTING_STARTED)

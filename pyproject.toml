@@ -4,13 +4,13 @@ build-backend = "hatchling.build"
 
 [project]
 name = "prefixwise"
-version = "0.12.5"
-description = "Name why your LLM prompt cache missed, price the miss, and measure tokens per successful task. A local proxy and CLI for OpenAI, Anthropic, vLLM, SGLang and LMCache."
+version = "0.13.0"
+description = "Name why your LLM prompt cache missed, price the miss, and measure tokens per successful task. A local proxy and CLI for OpenAI, Anthropic, Gemini, vLLM, SGLang and LMCache."
 dynamic = ["readme"]  # README.md with its relative links made absolute for PyPI (below)
 requires-python = ">=3.10"
 license = "MIT"
 authors = [{name = "Teja Chavali"}]
-keywords = ["llm", "prompt-caching", "kv-cache", "agents", "token-efficiency", "openai", "anthropic", "vllm", "sglang", "lmcache", "proxy"]
+keywords = ["llm", "prompt-caching", "kv-cache", "agents", "token-efficiency", "openai", "anthropic", "gemini", "vllm", "sglang", "lmcache", "proxy"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",
@@ -43,7 +43,7 @@ prefixwise = "prefixwise.pytest_plugin"  # names each test to `prefixwise check`
 engines = ["pyzmq>=25", "msgspec>=0.18"]
 otel = ["opentelemetry-sdk>=1.30", "opentelemetry-exporter-otlp-proto-http>=1.30"]
 log = ["redis>=5"]
-dev = ["pytest", "pyzmq>=25", "msgspec>=0.18", "prometheus-client", "openai", "anthropic", "litellm[mcp]", "opentelemetry-sdk>=1.30", "opentelemetry-exporter-otlp-proto-http>=1.30", "redis>=5"]
+dev = ["pytest", "pyzmq>=25", "msgspec>=0.18", "prometheus-client", "openai", "anthropic", "litellm[mcp]", "opentelemetry-sdk>=1.30", "opentelemetry-exporter-otlp-proto-http>=1.30", "redis>=5", "boto3", "google-genai"]
 
 # PyPI shows README.md as the project page. Its links are relative to the repository (docs/, experiments/,
 # benchmarks/, the top-level .md files), which PyPI cannot resolve, so the build rewrites them to GitHub.

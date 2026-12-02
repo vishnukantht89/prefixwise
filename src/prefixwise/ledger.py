@@ -25,11 +25,12 @@ from __future__ import annotations
 import time
 
 import json
+import os
 import sqlite3
 import sys
 from dataclasses import astuple, dataclass, fields
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 10
 
 
 @dataclass
@@ -51,7 +52,7 @@ class LedgerEntry:
     request_id: str | None = None
     completion_tokens: int = 0
     fixes: str | None = None  # comma-separated proxy fixes that rewrote this request
-    cost: float | None = None  # USD for the whole request; None = a rate was unknown
+    cost: float | None = None  # USD for the whole request; None = a rate was unknown, or no usage was reported
     price_as_of: str | None = None  # date of the price table that priced it
     # Schema 3 (docs/DATA.md): facts observed for every request, failures included.
     status: int = 200  # upstream HTTP status; >= 400 rows have no verdict and no tokens
@@ -70,7 +71,7 @@ class LedgerEntry:
     # Schema 4: the why behind the cause, where the evidence allows (prefixwise.details):
     # ttl_shortened, lookback_exceeded, markers_ignored, sent_before_cache_written,
     # shared_prefix_not_reused, thinking_stripped, cache_key_changed, host_restored,
-    # output_rerendered, volatile_prefix_at_start, session_header_dropped.
+    # output_rerendered, volatile_prefix_at_start, session_header_dropped, whitespace_only.
     detail: str | None = None
     # Schema 5: this request's own cache lifetime: what its write was granted or what it asked for
     # (Anthropic 300 or 3600; an X-Prefixwise-Cache-Ttl header; None when unknown, as on OpenAI).
@@ -89,6 +90,21 @@ class LedgerEntry:
     # Schema 8: 1 when this turn showed the cache still holding an unchanged prefix after its idle gap,
     # 0 when such a prefix came back short (prefixwise.lifetime learns lifetimes from them); None otherwise.
     lifetime_evidence: int | None = None
+    # Schema 9: seconds from when the compared turn was SENT to when this request was sent: the age of
+    # the cache entry this request could read, which a stated TTL is compared with. `gap_seconds` is
+    # the idle time (from that turn's end). None with no compared turn on this model, and on older rows.
+    cache_age_seconds: float | None = None
+    # Schema 9: what an expected miss cost. On an expiry (`ttl_expired`) of a prompt that had not
+    # changed, where what the previous turn left in the cache is known: the tokens it had left that
+    # this turn sent again, and what they cost above reading them (USD). Not waste, so not in
+    # `avoidable_*`: nothing in the request was wrong. None on every other row, and on older rows.
+    missed_tokens: int | None = None
+    missed_cost: float | None = None
+    # Schema 10: the id the request was priced by, where `model` is not it: on Azure, `model` is the
+    # deployment as sent, and the request is priced as the model the response named (or the one declared
+    # behind the deployment) in its zone (azure/<zone>/<model id>). What the report's "priced at a related
+    # model's rate" note reads for such rows. None on every other row, and on older rows.
+    priced_model: str | None = None
     schema_version: int = SCHEMA_VERSION
 
 
@@ -163,6 +179,63 @@ def avoidable_for_turn(legit: bool | None, prompt_tokens: int, cached_tokens: in
     return max(0, reusable - cached_tokens)
 
 
+# The expected miss that gets a figure: the cache entry expired. (Not an engine's eviction yet: what
+# an engine held is counted in blocks and its dollars are not priced. Not a miss after a change with
+# a legitimate cause, a compaction or a new tool: how much of the prompt before the change could
+# have been read is not known in tokens.)
+EXPECTED_MISS_CAUSES = frozenset({"ttl_expired"})
+
+
+def missed_for_turn(cause: str | None, legit: bool | None, prompt_tokens: int, cached_tokens: int,
+                    prev_prompt_tokens: int | None, prev_left_tokens: int | None, *,
+                    unchanged: bool = True, covered_tokens: int | None = None,
+                    marker_shared: bool = False) -> int | None:
+    """Tokens an expiry sent again that the previous turn had left in the cache, less what was read
+    all the same. A figure is given only where it is true:
+
+    - the cause is an expiry and is not waste (waste is counted in `avoidable_tokens`, never both);
+    - the prompt had not changed (`unchanged`): after a change, a live cache would not have served
+      the changed part, and how much it would have served is not known;
+    - what the previous turn left in the cache is known and is not zero (`prev_left_tokens`: what it
+      read plus what it wrote). A turn that left nothing had nothing to expire, and where a provider
+      does not report writes, what was held is a guess.
+
+    - what this request's own markers cover is known (`covered_tokens`: what it read plus what it
+      wrote, where its usage reports a write count). A read stops at a breakpoint, so a live cache
+      could not have served a request past its last one, whatever the previous turn had left;
+    - where its markers cover less than the previous turn left, its last marker is on a block the
+      previous turn had marked too (`marker_shared`). A live cache is read only at a place that was
+      written: with the last marker somewhere the previous turn had not marked, how much would
+      have been served is not known, and may be nothing.
+
+    None otherwise."""
+    if (legit is False or cause not in EXPECTED_MISS_CAUSES or not unchanged
+            or not prev_prompt_tokens or not prev_left_tokens or covered_tokens is None):
+        return None
+    reach = min(prev_prompt_tokens, prompt_tokens, prev_left_tokens)
+    if covered_tokens < reach:
+        if not marker_shared:
+            return None
+        reach = covered_tokens
+    return max(0, reach - cached_tokens)
+
+
+def held_for_turn(prev, cause: str, cached_tokens: int) -> int | None:
+    """The cap `avoidable_for_turn` takes as `prev_held_tokens`, as the collector computes it: what
+    the compared turn (a RequestSnapshot, or None) left in the cache, where that is known (Anthropic,
+    or any provider that reported a write) and is not zero. None, no cap, otherwise, and for a
+    breakpoint left early (`breakpoint_misplaced` while the cache served all it held): there the
+    waste is the stable prefix the breakpoint left out. A turn known to have left nothing needs no
+    cap of zero: the classifier gives no waste verdict after it, except for a request with no
+    cache_control at all, whose waste is what a marked, stable prompt would have reused."""
+    if prev is None or not (prev.provider == "anthropic" or prev.cache_written):
+        return None
+    held = prev.cached_tokens + prev.cache_written
+    if held and cause == "breakpoint_misplaced" and cached_tokens >= held:
+        return None
+    return held or None
+
+
 def reuse_adjusted_reads(write_multiplier: float, read_multiplier: float) -> float:
     """Model (not a verified fact): reads needed for a fix to pay.
 
@@ -188,9 +261,71 @@ _MIGRATIONS = {"task_id": "TEXT", "request_id": "TEXT", "completion_tokens": "IN
                "unread_write_tokens": "INTEGER", "unread_write_cost": "REAL",  # schema 6
                "cost_cache_read": "REAL", "cost_input": "REAL", "cost_cache_write": "REAL",
                "cost_output": "REAL",  # schema 7
-               "lifetime_evidence": "INTEGER"}  # schema 8
+               "lifetime_evidence": "INTEGER",  # schema 8
+               "cache_age_seconds": "REAL", "missed_tokens": "INTEGER", "missed_cost": "REAL",  # schema 9
+               "priced_model": "TEXT"}  # schema 10
 
 _COLUMNS = [f.name for f in fields(LedgerEntry)]
+
+
+_SCRUB_WHERE = ("session_id >= '{' AND session_id < '|' AND json_valid(session_id) "
+                "AND json_type(session_id, '$.session_id') = 'text' AND json_extract(session_id, '$.session_id') != '' "
+                "AND json_type(session_id, '$.device_id') = 'text' AND json_type(session_id, '$.account_uuid') = 'text'")
+REBUILD_MAX_BYTES = 256 * 1024 * 1024  # a larger ledger is not rebuilt on open: that would hold the write lock too long
+
+
+def _scrub_claude_code_ids(conn, path: str = "") -> int:
+    """Rows written before 0.12.7 keyed a Claude Code session on its whole metadata.user_id, a JSON
+    string carrying the device and account ids. Rewrite each to its session_id alone. Only Claude
+    Code's shape is touched (device_id, account_uuid and session_id, all text), and a read-only check
+    comes first, so an open with nothing to rewrite never waits for the write lock. Returns the rows
+    rewritten; a ledger another process is writing is left for a later open, and says so."""
+    try:
+        if not conn.execute(f"SELECT EXISTS (SELECT 1 FROM entries WHERE {_SCRUB_WHERE})").fetchone()[0]:
+            return 0
+    except Exception:  # noqa: BLE001 - an SQLite without JSON functions: nothing can be done here
+        return 0
+    try:
+        conn.execute("PRAGMA secure_delete = ON")  # the old values are zeroed where they are freed
+        cur = conn.execute(f"UPDATE entries SET session_id = json_extract(session_id, '$.session_id') WHERE {_SCRUB_WHERE}")
+        return cur.rowcount or 0
+    except Exception:  # noqa: BLE001 - busy (another process is writing) or read-only
+        print(f"prefixwise: {path or 'the ledger'} still holds Claude Code's device and account ids in older rows, "
+              "but could not rewrite them now (another process is writing it, or it is read-only); open it again "
+              "once that stops (0.12.7)", file=sys.stderr)
+        return 0
+
+
+def _purge_freed_pages(conn, path: str, scrubbed: int) -> None:
+    """After a scrub, the old values can still sit in the file's freed pages and in the write-ahead
+    log. Rebuild the file (VACUUM) and empty the log, so the device and account ids are gone from the
+    ledger itself; copies and backups taken before keep them. Only if nothing else is using the file
+    right now (a short busy timeout, and the checkpoint must complete), and only for a ledger small
+    enough to rebuild quickly; otherwise say what is left and the command that finishes it."""
+    done = (f"prefixwise: removed Claude Code's device and account ids from {scrubbed} ledger row(s) in {path} "
+            "(0.12.7 keeps the session id only)")
+    finish = (f"; old values may remain in the file's free space until you stop every Prefixwise process using it "
+              f"and run: sqlite3 {path} VACUUM")
+    try:
+        size = os.path.getsize(path) + (os.path.getsize(path + "-wal") if os.path.exists(path + "-wal") else 0)
+    except OSError:
+        size = 0
+    if size > REBUILD_MAX_BYTES:
+        print(f"{done}, but did not rebuild the {size // (1024 * 1024)} MB file now{finish}", file=sys.stderr)
+        return
+    try:
+        conn.execute("PRAGMA busy_timeout = 1000")
+        conn.execute("VACUUM")
+        busy, log, checkpointed = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        ok = not busy and (log <= 0 or checkpointed >= log)
+    except Exception:  # noqa: BLE001 - another process holds it
+        ok = False
+    finally:
+        try:
+            conn.execute("PRAGMA busy_timeout = 10000")
+        except Exception:  # noqa: BLE001
+            pass
+    print(done if ok else f"{done}, but another process was using the file{finish}", file=sys.stderr)
 
 
 class Ledger:
@@ -237,12 +372,15 @@ class Ledger:
             self.conn.execute("CREATE INDEX IF NOT EXISTS entries_request ON entries(request_id)")
             self.conn.execute("CREATE INDEX IF NOT EXISTS entries_session ON entries(session_id)")
             self.conn.execute("CREATE INDEX IF NOT EXISTS entries_time ON entries(recorded_at)")
+            scrubbed = _scrub_claude_code_ids(self.conn, path)
             self.conn.execute(
                 """CREATE TABLE IF NOT EXISTS tasks (
                     task_id TEXT PRIMARY KEY, success INTEGER NOT NULL, recorded_at REAL
                 )"""
             )
             self.conn.commit()
+            if scrubbed:
+                _purge_freed_pages(self.conn, path, scrubbed)
 
     def add_sink(self, sink) -> None:
         """A LedgerSink (record(entry, at), close(timeout)) that gets a copy of every row once it is

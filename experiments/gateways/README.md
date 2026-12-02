@@ -32,7 +32,7 @@ python gateway_check.py --gateway http://127.0.0.1:8080 --ledger gw.db \
 Other options: `--header K:V` (the gateway's own headers), `--session-header NAME` (also send the conversation
 id under a gateway's forwarded-header name, e.g. Bifrost's `x-bf-eh-x-prefixwise-session-id`),
 `--openai-model`, `--anthropic-model`, `--formats openai,anthropic`, `--chunked` (send request bodies with
-`Transfer-Encoding: chunked` and no `Content-Length`, as Envoy-based gateways do when they rewrite a body). It writes `--out` (JSON) and exits 1 when
+`Transfer-Encoding: chunked` and no `Content-Length`, as Plano, built on Envoy, does). It writes `--out` (JSON) and exits 1 when
 any conversation is wrong. With `--backend` it refuses ports already in use, and it reads the ledger
 read-only, so a wrong `--ledger` path is an error rather than an empty new file.
 Several checks can share one backend at a time, as long as each gateway passes some conversation id:
@@ -44,4 +44,4 @@ streaming and returned errors when streamed; Bifrost and Plano did not start. Ro
 happen without Prefixwise too (its own); Bifrost needs a virtual key; Plano showed that `prefixwise serve` read
 chunked request bodies as empty (fixed; `--chunked` checks it). Round 3: Plano and Bifrost pass every check on the
 fix, streamed and not; behind Bifrost the conversation id arrives through the body's `user` / `metadata.user_id`
-or `x-bf-eh-x-prefixwise-session-id`. Where the four stand: `runs/2026-11-24-round3.md`.
+or `x-bf-eh-x-prefixwise-session-id` (send that one with `--fix cache_key`, which keys only on a conversation id, never on `user`). Where the four stand: `runs/2026-11-24-round3.md`.

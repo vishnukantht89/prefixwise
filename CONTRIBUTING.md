@@ -7,7 +7,7 @@ Thanks for trying Prefixwise. Bug reports with a reproduction are the most usefu
 ```bash
 git clone https://github.com/tejachavali/prefixwise && cd prefixwise
 python -m pip install -e ".[dev]"
-python -m pytest tests -q            # the whole suite runs in ~15 s, no network
+python -m pytest tests -q            # the whole suite: about 3 minutes, no network
 python experiments/e1_open/e1_open.py --mock
 ```
 
@@ -54,6 +54,12 @@ Each release:
 4. `.github/workflows/release.yml` checks that the tag matches the version, runs the tests, builds, publishes to PyPI,
    then creates the GitHub Release from that version's CHANGELOG section with the same files (so the Releases page
    never lags PyPI). `tests/test_release.py` fails early if the CHANGELOG has no section for the current version.
+5. Once that workflow has finished (the version is on PyPI), move the minor tag the GitHub Action resolves
+   (`uses: tejachavali/prefixwise@v0.3`) to the release: `git fetch --tags --force origin && git tag -f v0.3 v0.3.0 &&
+   git push -f origin v0.3`. Moved earlier, a job on the minor tag could use inputs the PyPI version does not know.
+   On a new minor version (`v0.13.0`), the same commands create the new minor tag (`v0.13`), and the previous one
+   (`v0.12`) is left where it is. The release commit already points the README and the GUIDE at the new tag, so
+   create it as soon as the workflow has finished.
 
 ## Security
 

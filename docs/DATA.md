@@ -11,9 +11,12 @@ Design note, 2026-11-07.
    tokens) are kept only as "as computed then", with the price-table date.
 2. **Record every request, failures included.** A ledger of successful requests only
    biases every rate (survivorship). Failed requests get a row with their status and no
-   verdict: an upstream error, an unreachable upstream, a stream cut off by the upstream, or
-   by the client (status 499). A response that arrived without usage is not a failure: it is a
-   verdict row (`unknown`), streamed or not.
+   verdict: an upstream error (`error` holds its type, or `http_<status>`), an unreachable or
+   broken-off upstream (502), a stream cut off by the upstream before the model finished
+   (`upstream_dropped`) or ended by its error event (the event's type), a stream the client left
+   (`client_disconnected`, status 499), and a request or response Prefixwise itself could not
+   read or record (`not_recorded`: the client still got its answer). A response that arrived
+   without usage is not a failure: it is a verdict row (`unknown`), streamed or not.
 3. **One definition per metric.** Each metric has a name, formula, unit, valid groupings
    and caveats, in one module (`prefixwise.metrics`). The CLI, the HTTP API, exports and
    any future UI call it; none computes its own. The catalog is served by the API, so the
@@ -42,18 +45,21 @@ Added (observed today, previously dropped):
 | field | why |
 |---|---|
 | `status`, `error` | failed requests are rows too: error rates, unbiased denominators |
-| `api`, `stream` | chat / responses / messages; streamed or not |
+| `api`, `stream` | chat / responses / messages / generate_content (Gemini); streamed or not |
 | `uncached_tokens`, `cache_write_tokens` | the token breakdown behind cost and hit rate |
 | `latency_ms`, `overhead_ms` | upstream time; Prefixwise's own processing time |
-| `gap_seconds` | time since the session's previous turn (TTL questions) |
+| `gap_seconds` | idle time: from the end of the turn this request was compared with to this request being sent. A stated TTL is compared with the entry's age instead (`cache_age_seconds`) |
 | `evidence`, `secondary_causes` | why the verdict was given, in Prefixwise's own words |
 | `divergence_role`, `divergence_index` | where the prompt first changed (system, tools, messages, ...) |
 | `schema_version` | rows say which schema wrote them |
 | `cache_ttl_seconds` (schema 5) | the request's own cache lifetime: what its write was granted, or asked for (Anthropic 300 or 3,600; the `X-Prefixwise-Cache-Ttl` header; empty when unknown): what the 5-minute vs 1-hour advice reads |
 | `unread_write_tokens`, `unread_write_cost` (schema 6) | a miss of the same conversation that replaced the prefix (or let it expire) and did not read back the previous turn's cache write, in whole or in part: a read that stops inside the stable system+tools prefix leaves the whole write unread. The tokens written and never read, and the surcharge paid to write them above sending them uncached (`prefixwise report`: "cache writes never read"; not part of avoidable cost) |
+| `cache_age_seconds` (schema 9) | the age of the cache entry this request could read: seconds from when the turn it was compared with was sent (not when it ended: a provider counts an entry's lifetime from the request that wrote or read it) to when this request was sent. What a stated TTL is compared with, and what the 5-minute vs 1-hour advice reads (it falls back to `gap_seconds` on older rows). Empty on a first request and on a model switch |
+| `missed_tokens`, `missed_cost` (schema 9) | what an expiry cost. On a `ttl_expired` row whose prompt had not changed (the classifier judged an unchanged prompt that came back short; in `import claude-code`, the same model, Claude Code version and system prompt across the gap, the same effort on models where effort is part of the prompt, and no diagnosis from Anthropic that names a change) and whose previous turn is known to have left something in the cache (its usage reports a cache-write count): the tokens that turn had left that this turn sent again (the shorter of the two prompts, no more than was left and no more than this request's own markers cover, which is what it read plus wrote, less what was read all the same; where its markers cover less than was left, only when its last marker is on a block the previous turn had marked too, which a log cannot show, so the import gives none there), and what they cost above reading them in USD (at what this request wrote, the 1-hour part first since it comes first in a prompt, and as plain input beyond what it wrote). Not waste, so never also in `avoidable_tokens`: nothing in the request was wrong, but it is on the bill. It is a gross figure: what was paid again, before the cost of anything that would have kept the entry (a 1-hour cache costs more to write, and no stated lifetime is longer than an hour). Empty on every other row: an expiry of a prompt that had also changed, a previous turn that left nothing, or usage on either turn that reports no write count (every provider but Anthropic today, and a compatible server that leaves the count out), an engine's eviction, a compaction, a new tool or another model, and rows from before 0.12.9 (0.12.8 was not published). Metrics: `missed_tokens`, `missed_cost_usd`, `requests_missed`, `requests_missed_priced` |
+| `priced_model` (schema 10) | the id an Azure row was priced by, `azure/<zone>/<model>`: the model the response named, or the one declared behind the deployment, in the zone it was declared in. Its `model` is the deployment as sent, so the report's "priced at a related model's rate" note reads this. Empty on every other row, and on older rows; a sink row carries the key only when it has a value |
 | `lifetime_evidence` (schema 8) | on a provider that states no cache lifetime: 1 when this turn's unchanged prefix was still read after its idle gap, 0 when it came back short (under half, and not explained by a changed cache key); empty otherwise. What the observed cache lifetime per model is learned from (`prefixwise report`) |
 | `cost_cache_read`, `cost_input`, `cost_cache_write`, `cost_output` (schema 7) | the request's cost split by what it paid for: tokens read from the cache, new uncached input, cache writes, output. They sum to `cost`; empty when unpriced, and on rows written before schema 7. The report's "Where the bill went" line, and the share that re-reads context already cached (a floor a better hit rate does not lower) |
-| `detail` (schema 4) | the why behind the cause, where the evidence allows: `ttl_shortened`, `lookback_exceeded`, `markers_ignored`, `sent_before_cache_written`, `shared_prefix_not_reused`, `thinking_stripped`, `cache_key_changed`, `host_restored`, `output_rerendered`, `session_header_dropped` (`prefixwise.details`); a dimension and filter in `/api/v1` |
+| `detail` (schema 4) | the why behind the cause, where the evidence allows: `ttl_shortened`, `lookback_exceeded`, `markers_ignored`, `sent_before_cache_written`, `shared_prefix_not_reused`, `thinking_stripped`, `cache_key_changed`, `host_restored`, `output_rerendered`, `session_header_dropped` (`prefixwise.details`), and `whitespace_only` (`prefixwise.classifier`, from the blocks alone); a dimension and filter in `/api/v1` |
 
 ## Metrics (v1 catalog)
 
@@ -67,7 +73,8 @@ task, day/hour:
 - cost, avoidable cost, priced requests (dollars cover priced requests only, and say so)
 - cost of cache re-reads, new input, cache writes and output (requests priced since schema 7)
 - waste requests (verdict says the miss was avoidable)
-- tokens per successful task, cost per successful task
+- tokens per successful task, cost per successful task (the report's "Tasks" lines add what the failed tasks
+  took of it, what was avoidable on those tasks and the cause that wasted most; `tasks` in `report --json`)
 - latency p50/p95, Prefixwise overhead p50/p95 (requests with a verdict; exact, computed in
   SQLite, so a query never loads a whole column)
 - native agreement (where a provider gives its own reason)
@@ -130,14 +137,52 @@ CREATE TABLE prefixwise.entries (
     detail Nullable(String), cache_ttl_seconds Nullable(Float64), unread_write_tokens Nullable(Int64),
     unread_write_cost Nullable(Float64), cost_cache_read Nullable(Float64), cost_input Nullable(Float64),
     cost_cache_write Nullable(Float64), cost_output Nullable(Float64), lifetime_evidence Nullable(UInt8),
-    schema_version Int64, recorded_at Float64
+    cache_age_seconds Nullable(Float64), missed_tokens Nullable(Int64), missed_cost Nullable(Float64),
+    priced_model Nullable(String), schema_version Int64, recorded_at Float64
 ) ENGINE = MergeTree ORDER BY (model, recorded_at);
 ```
 
-A table made from an earlier version of this statement needs each newer column added before rows that carry it
-arrive, for example for schema 8: `ALTER TABLE prefixwise.entries ADD COLUMN lifetime_evidence Nullable(UInt8)`.
+**Older tables.** Every column of the first version of this statement (schema 6) is sent on every row, null when
+empty. The columns added since are sent to ClickHouse only on a row that has a value for them. A row without one
+has no key, and a table that has the column stores NULL there, its default (as in the statements above; a column
+you gave a DEFAULT gets that default while `input_format_defaults_for_omitted_fields` is on, ClickHouse's default,
+and NULL when it is off):
 
-`cause` is null on a failure row (`status` >= 400 or `error` set); booleans arrive as 0/1. A sink receives rows
+| column | schema | rows that have a value |
+|---|---|---|
+| `cost_cache_read`, `cost_input`, `cost_cache_write`, `cost_output` | 7 | every priced row: most rows |
+| `lifetime_evidence` | 8 | almost every turn after a session's first on a provider that states no cache lifetime (OpenAI and others; never Anthropic): whether its unchanged prefix was still read after the gap |
+| `cache_age_seconds` | 9 | every turn after a session's first on its model: most rows |
+| `missed_tokens`, `missed_cost` | 9 | an expiry (`ttl_expired`) that gets a figure: Anthropic rows only today |
+| `priced_model` | 10 | Azure rows of deployments declared in a Data Zone or with a model |
+
+So a table needs every column of the first version, and each later column before the first row with a value for
+it arrives. What happens to a row that names a column the table lacks depends on ClickHouse's
+`input_format_skip_unknown_fields`, which the sink does not set (yours applies; on by default since ClickHouse
+22.6). On, ClickHouse skips that key and stores the rest of the row: the column stays empty for that row, also
+after you add it. Off, ClickHouse refuses the whole insert (error 117, "Unknown field found while parsing
+JSONEachRow format"), which the sink treats as a permanent error: it drops the batch and counts it (`dropped`),
+every row in it, also those that had no such value. Those rows are still in the ledger (`prefixwise export`).
+
+To bring a table from any earlier version of the statement to schema 10:
+
+```sql
+ALTER TABLE prefixwise.entries
+    ADD COLUMN IF NOT EXISTS cost_cache_read Nullable(Float64), ADD COLUMN IF NOT EXISTS cost_input Nullable(Float64),
+    ADD COLUMN IF NOT EXISTS cost_cache_write Nullable(Float64), ADD COLUMN IF NOT EXISTS cost_output Nullable(Float64),
+    ADD COLUMN IF NOT EXISTS lifetime_evidence Nullable(UInt8),
+    ADD COLUMN IF NOT EXISTS cache_age_seconds Nullable(Float64), ADD COLUMN IF NOT EXISTS missed_tokens Nullable(Int64),
+    ADD COLUMN IF NOT EXISTS missed_cost Nullable(Float64),
+    ADD COLUMN IF NOT EXISTS priced_model Nullable(String);
+```
+
+The JSONL sink writes every key on every line, null when empty, except `priced_model`, which is written only
+with a value. A sink of your own (a `LedgerSink` passed to `Ledger.add_sink`) still receives every field of the
+entry, the later columns included as None when empty, so if it inserts into a table it must handle the newer
+columns itself: add them to the table, or leave them out of its rows while they are None.
+
+In the rows the JSONL and ClickHouse sinks write, `cause` is null on a failure row (`status` >= 400 or `error` set)
+and booleans arrive as 0/1; a sink of your own gets the entry's Python values. A sink receives rows
 from the moment it is configured; earlier rows are in the ledger (`prefixwise export`). A ClickHouse error that
 names a permanent cause (a schema mismatch) drops the batch and is counted, while a busy server is retried.
 

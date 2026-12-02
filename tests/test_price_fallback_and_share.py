@@ -25,9 +25,9 @@ def test_a_claude_point_release_is_priced_at_the_nearest_known_version():
     assert t.resolve("us.anthropic.claude-opus-4-8-v1:0") == ("claude-opus-4-8", t.models["claude-opus-4-8"], False)
     assert t.resolve("gpt-5.6") == (None, None, False)  # no family rule for OpenAI ids: unpriced, said so
     assert t.resolve("some-llama")[1] is None
-    # a dated snapshot on a major-only id is not a minor version: Opus 4 (20250514) is the $15 generation
+    # a dated snapshot on a major-only id is not a minor version: Opus 4 (20250514) is its own row now
     key, rates, approx = t.resolve("claude-opus-4-20250514")
-    assert (key, approx) == ("claude-opus-4-1", True) and rates["input"] == 15.0
+    assert (key, approx) == ("claude-opus-4", False) and rates["input"] == 15.0
     assert t.resolve("claude-opus-4-9-fast")[1] is None
     # every current Claude model on the pricing page is in the table
     for m in ("claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-opus-4-5",
@@ -50,7 +50,10 @@ def test_the_report_names_approximate_and_unpriced_models():
 
 
 def test_share_block_has_the_numbers_and_no_text():
-    p = proxy([a_usage(write5=8_000), a_usage(fresh=8_000), a_usage(fresh=8_000)])
+    # Each turn that misses writes its prefix again, as Anthropic does for a marked prompt. (A marked
+    # turn that reports 0 written and 0 read is one whose markers were not honoured: the turn after
+    # it is then `unknown`, which is another line of the block; tests/test_classifier_verdicts.py.)
+    p = proxy([a_usage(write5=8_000), a_usage(write5=8_000), a_usage(write5=8_000)])
     secret = "zqx-never-shown"
     msgs = [{"role": "user", "content": f"please {secret}"}]
     p.handle("anthropic", body(msgs, model="claude-opus-4-8"), {"x-prefixwise-session-id": "s"})

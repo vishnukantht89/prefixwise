@@ -4,19 +4,25 @@ Each case builds a real request body (tools with JSON schemas, a system prompt t
 timestamp, a multi-turn conversation with tool calls and results) in Anthropic's or OpenAI's
 shape, fingerprints it exactly as the proxy does, applies ONE known change for the next turn, and
 checks that the verdict names that change. Seeded, so a failure reproduces: the case id names the
-seed. These are the rules docs/ALGORITHM.md states; a failure here is a bug in one or the other."""
+seed. These are the rules docs/ALGORITHM.md states; a failure here is a bug in one or the other.
+
+PREFIXWISE_TEST_INVARIANT_SEEDS=20 runs every generated test on 20 times as many seeds (the first
+seeds are the same ones, so a default run is a subset of a longer one). The name starts with
+PREFIXWISE_TEST_ because conftest.py removes every other PREFIXWISE_ variable from the environment."""
 
 import copy
 import json
+import os
 import random
 
 import pytest
 
 from prefixwise.classifier import (MissCause, RequestSnapshot, classify, first_divergence, served_all)
 from prefixwise.fingerprint import Fingerprinter
-from prefixwise.ledger import avoidable_for_turn
+from prefixwise.ledger import avoidable_for_turn, held_for_turn
 from prefixwise.proxy import extract_blocks
 
+SEEDS = max(1, int(os.environ.get("PREFIXWISE_TEST_INVARIANT_SEEDS", "1")))  # a multiplier on every seed count below
 FP = Fingerprinter()
 MODELS = {"anthropic": "claude-sonnet-4-6", "openai": "gpt-5"}
 WORDS = ("search", "read", "write", "list", "grep", "fetch", "edit", "run", "plan", "test", "diff", "open")
@@ -192,6 +198,50 @@ MUTATIONS = [m_reorder_tools, m_reorder_keys, m_required_order, m_add_tool, m_re
              m_system_stamp, m_system_word, m_edit_history, m_edit_tool_result]
 
 
+# -- whitespace-only changes: the same text with other whitespace inside a string (#236). Each returns
+# the next body, or None if not applicable. -----------------------------------------------------
+
+_RESPACE = (lambda t: t + "\n", lambda t: t.replace(" ", "\t", 1), lambda t: t.replace(" ", "\r\n", 1),
+            lambda t: t.replace(" ", "  ", 1), lambda t: t.replace(" ", "\u3000", 1))
+
+
+def w_tool(rng, b, p):
+    t = b["tools"][rng.randrange(len(b["tools"]))]
+    t = t if p == "anthropic" else t["function"]
+    t["description"] = rng.choice(_RESPACE)(t["description"])
+    return b
+
+
+def w_system(rng, b, p):
+    _set_system(b, p, rng.choice(_RESPACE)(_system_text(b, p)))
+    return b
+
+
+def w_history(rng, b, p):
+    msgs = _conv_msgs(b, p)
+    users = [m for m in msgs[:-1] if m["role"] == "user" and isinstance(m["content"], str)]
+    if not users:
+        return None
+    m = rng.choice(users)
+    m["content"] = rng.choice(_RESPACE)(m["content"])
+    return b
+
+
+def w_tool_result(rng, b, p):
+    msgs = _conv_msgs(b, p)
+    results = [m for m in msgs if (m["role"] == "tool" if p == "openai" else
+                                   isinstance(m["content"], list) and m["content"][0].get("type") == "tool_result")]
+    if not results:
+        return None
+    holder = rng.choice(results)
+    holder = holder if p == "openai" else holder["content"][0]
+    holder["content"] = rng.choice(_RESPACE)(holder["content"])
+    return b
+
+
+WHITESPACE_MUTATIONS = [w_tool, w_system, w_history, w_tool_result]
+
+
 def _snap(body, provider, prompt, cached, gap=5.0, ttl=300.0, engine=False, **kw):
     return RequestSnapshot(model=body["model"], provider=provider,
                            blocks=FP.fingerprint_blocks(extract_blocks(body, provider)),
@@ -209,7 +259,7 @@ def _cases(n):
         yield seed, rng, provider, body, mutation
 
 
-CASES = list(_cases(600))
+CASES = list(_cases(600 * SEEDS))
 
 
 # -- invariants -------------------------------------------------------------------------------
@@ -220,30 +270,52 @@ def test_one_change_is_named_and_a_full_read_is_never_a_miss(seed, rng, provider
     if applied is None:
         pytest.skip("change not applicable to this conversation")
     nxt, expected = applied
-    prev = _snap(body, provider, 20_000, 0)
+    # What the previous turn left in the cache, as the collector would know it: nothing known (no
+    # write count), its whole prompt (it wrote it), or, on Anthropic, known to be nothing (it
+    # carried cache_control, reported a write count, and read and wrote 0).
+    left = ("not known", "its prompt", "nothing")[seed % 3]
+    # (How many tokens the previous turn's markers covered, by the collector's estimate: under the
+    # model's minimum of 1,024, far above it, or not known.)
+    marked = ((300, 300), (5_000, 5_000), None)[(seed // 3) % 3]
+    prev = _snap(body, provider, 20_000, 0, cache_written=20_000 if left == "its prompt" else 0,
+                 write_reported=provider == "anthropic" and left != "not known", marked_tokens=marked)
+    left_nothing = provider == "anthropic" and left == "nothing"
     engine = provider == "openai" and rng.random() < 0.3  # behind vLLM/SGLang: system before tools
     # 1. A miss (nothing read): the verdict is exactly the change made, with its legitimacy.
     miss = classify(prev, _snap(nxt, provider, 20_400, 0, engine=engine))
-    assert miss.cause is expected, (seed, mutation.__name__, miss.cause, miss.evidence)
-    assert miss.legit is (False if expected in WASTE else True if expected in LEGIT else None)
+    if left_nothing:
+        # ...unless the previous turn is known to have left nothing: then nothing was lost, and the
+        # change, kept as a secondary cause, is never waste (so no waste verdict has 0 avoidable).
+        # Below the minimum when the marked part was small (or its size is not known); not known
+        # when it was far above the minimum: the markers were not honoured.
+        assert miss.cause is (MissCause.UNKNOWN if marked == (5_000, 5_000) else MissCause.BELOW_MIN_PREFIX), (seed, miss)
+        assert miss.legit is None and expected in miss.secondary and not miss.score, (seed, miss)
+    else:
+        assert miss.cause is expected, (seed, mutation.__name__, miss.cause, miss.evidence)
+        assert miss.legit is (False if expected in WASTE else True if expected in LEGIT else None)
     # 2. The ledger's "first changed" column agrees with the cause about where the prefix broke.
     div = first_divergence(prev.blocks, _snap(nxt, provider, 1, 0).blocks, engine=engine)
     if expected in ROLE_OF:
         assert div is not None and ROLE_OF[expected] in div["role"], (seed, expected, div)
     # 3. A partial read (half of the prefix): still the change, not a hit.
     part = classify(prev, _snap(nxt, provider, 20_400, 10_000, engine=engine))
-    assert part.cause is expected and part.legit is miss.legit
+    assert part.cause is expected
+    assert part.legit is (False if expected in WASTE else True if expected in LEGIT else None)
     # 4. The cache served the whole reusable prefix: no miss is claimed, the change stays secondary.
     full = classify(prev, _snap(nxt, provider, 20_400, 20_000, engine=engine))
     assert full.cause is MissCause.NONE and expected in full.secondary and full.legit is None
-    # 5. Avoidable tokens: only for waste, never more than what was reusable minus what was read.
+    # 5. Avoidable tokens, computed as the collector computes them (capped at what the previous turn
+    # is known to have left): only for waste, never more than what was reusable minus what was
+    # read, and positive whenever the verdict is waste and less than the reusable prefix was read.
     for verdict, cached in ((miss, 0), (part, 10_000), (full, 20_000)):
-        avoid = avoidable_for_turn(verdict.legit, 20_400, cached, 20_000)
+        held = held_for_turn(prev, verdict.cause.value, cached)
+        assert held == (20_000 if left == "its prompt" else None)
+        avoid = avoidable_for_turn(verdict.legit, 20_400, cached, 20_000, held)
         assert 0 <= avoid <= 20_000 - cached
         assert (avoid > 0) == (verdict.legit is False and cached < 20_000)
 
 
-@pytest.mark.parametrize("seed", range(200))
+@pytest.mark.parametrize("seed", range(200 * SEEDS))
 def test_appending_is_never_a_change(seed):
     rng = random.Random(10_000 + seed)
     provider = rng.choice(["anthropic", "openai"])
@@ -257,7 +329,7 @@ def test_appending_is_never_a_change(seed):
     assert div is not None and "appended" in div["kind"]
 
 
-@pytest.mark.parametrize("seed", range(100))
+@pytest.mark.parametrize("seed", range(100 * SEEDS))
 def test_engine_evidence_decides_only_when_the_prompt_did_not_change(seed):
     rng = random.Random(20_000 + seed)
     body = _body(rng, "openai", rng.randint(2, 5), rng.randint(2, 4), None)
@@ -275,7 +347,7 @@ def test_engine_evidence_decides_only_when_the_prompt_did_not_change(seed):
         assert v.cause is expected
 
 
-@pytest.mark.parametrize("seed", range(100))
+@pytest.mark.parametrize("seed", range(100 * SEEDS))
 def test_model_switch_and_first_turn_win_and_classification_is_deterministic(seed):
     rng = random.Random(30_000 + seed)
     provider = rng.choice(["anthropic", "openai"])
@@ -320,7 +392,7 @@ def _first_changed_cause(prev_body, nxt_body, provider, engine):
     return None
 
 
-@pytest.mark.parametrize("seed", range(300))
+@pytest.mark.parametrize("seed", range(300 * SEEDS))
 def test_with_two_changes_the_earliest_one_is_named(seed):
     rng = random.Random(40_000 + seed)
     provider = rng.choice(["anthropic", "openai"])
@@ -365,7 +437,7 @@ def _reorder_keys(value, rng):
     return value
 
 
-@pytest.mark.parametrize("seed", range(300))
+@pytest.mark.parametrize("seed", range(300 * SEEDS))
 def test_hashes_ignore_exactly_what_they_should(seed):
     rng = random.Random(50_000 + seed)
     value = {"name": rng.choice(WORDS), "spec": _rand_json(rng)}
@@ -385,9 +457,19 @@ def test_hashes_ignore_exactly_what_they_should(seed):
     s3 = FP.fingerprint_block("system", 0, "You are thorough. " + stamp(1, 1, 1))
     assert s1.masked == s2.masked
     assert s3.masked != s1.masked
+    # Whitespace inside a string: raw and canonical differ (the model sees other bytes), unspaced is
+    # equal. Key order leaves unspaced equal too; a content change does not.
+    value["note"] = "the " + " ".join(rng.choices(WORDS, k=3)) + " to use"
+    respaced = copy.deepcopy(value)
+    respaced["note"] = rng.choice(_RESPACE)(value["note"])
+    a, r = FP.fingerprint_block("tools", 0, value), FP.fingerprint_block("tools", 0, respaced)
+    assert a.raw != r.raw and a.canonical != r.canonical and a.unspaced == r.unspaced
+    assert FP.fingerprint_block("tools", 0, _reorder_keys(respaced, rng)).unspaced == a.unspaced
+    changed["note"] = value["note"]
+    assert FP.fingerprint_block("tools", 0, changed).unspaced != a.unspaced
 
 
-@pytest.mark.parametrize("seed", range(100))
+@pytest.mark.parametrize("seed", range(100 * SEEDS))
 def test_a_mid_conversation_developer_message_is_growth_not_a_system_edit(seed):
     """OpenAI-style agents append developer or system reminders mid-conversation. The provider
     renders them where they were sent, so appending one is growth; only the leading system and
@@ -407,7 +489,7 @@ def test_a_mid_conversation_developer_message_is_growth_not_a_system_edit(seed):
     assert v.cause not in CHANGE_CAUSES, (seed, v)
 
 
-@pytest.mark.parametrize("seed", range(200))
+@pytest.mark.parametrize("seed", range(200 * SEEDS))
 def test_avoidable_never_exceeds_what_was_unread_of_the_shorter_prompt(seed):
     rng = random.Random(70_000 + seed)
     prev_p = rng.randint(1, 10**6)
@@ -421,3 +503,65 @@ def test_avoidable_never_exceeds_what_was_unread_of_the_shorter_prompt(seed):
             assert avoid <= max(0, held - cached)
         if legit is not False:
             assert avoid == 0
+        # A count of zero held is no cap (a turn known to have left nothing gets no waste verdict
+        # at all, section 2.2; a zero cap would make a waste verdict with nothing avoidable).
+        assert avoidable_for_turn(legit, curr_p, cached, prev_p, 0) == avoidable_for_turn(legit, curr_p, cached, prev_p)
+
+
+@pytest.mark.parametrize("seed", range(100 * SEEDS))
+def test_two_changes_after_a_turn_that_left_nothing_are_never_waste(seed):
+    """Invariant 6 through the collector's own cap, where it once broke: after an Anthropic turn
+    that carried cache_control and left nothing, no change yields a waste verdict with 0 avoidable
+    tokens, because no change yields a waste verdict."""
+    rng = random.Random(80_000 + seed)
+    body = _body(rng, "anthropic", rng.randint(2, 5), rng.randint(3, 5), "2026-11-12T09:00:00Z")
+    nxt = _append_turn(body)
+    for mutation in rng.sample(MUTATIONS, 2):
+        applied = mutation(rng, nxt, "anthropic")
+        nxt = applied[0] if applied else nxt
+    prev = _snap(body, "anthropic", 20_000, 0, write_reported=True)
+    for cached in (0, 6_000, 20_000):
+        v = classify(prev, _snap(nxt, "anthropic", 20_400, cached))
+        avoid = avoidable_for_turn(v.legit, 20_400, cached, 20_000, held_for_turn(prev, v.cause.value, cached))
+        assert (avoid > 0) == (v.legit is False and cached < 20_000), (seed, cached, v)
+        if cached == 0:
+            assert v.legit is not False, (seed, v)
+
+
+
+@pytest.mark.parametrize("seed", range(300 * SEEDS))
+def test_whitespace_only_is_named_alone_and_never_beside_another_change(seed):
+    """A whitespace-only edit of one block (a tool's description, the system prompt, an earlier user
+    message, a tool result) alone gets the `whitespace_only` detail. With any other single change from
+    MUTATIONS anywhere else in the request, made before or after it, it never does: "only whitespace
+    changed" would not be true of the request (invariant 11)."""
+    rng = random.Random(90_000 + seed)
+    provider = rng.choice(["anthropic", "openai"])
+    engine = provider == "openai" and rng.random() < 0.3
+    body = _body(rng, provider, rng.randint(2, 5), rng.randint(2, 5),
+                 "2026-11-12T09:00:00Z" if rng.random() < 0.6 else None)
+    ws, real = rng.choice(WHITESPACE_MUTATIONS), rng.choice(MUTATIONS)
+    prev = _snap(body, provider, 20_000, 0, engine=engine)
+    alone = ws(rng, _append_turn(body), provider)
+    if alone is None:
+        pytest.skip("whitespace change not applicable")
+    v = classify(prev, _snap(alone, provider, 20_400, 0, engine=engine))
+    assert v.cause in CHANGE_CAUSES and v.detail == "whitespace_only", (seed, ws.__name__, v)
+    if rng.random() < 0.5:  # the whitespace change first, then the real one
+        applied = real(rng, copy.deepcopy(alone), provider)
+        both = applied[0] if applied else None
+    else:  # the real change first, then the whitespace one
+        applied = real(rng, _append_turn(body), provider)
+        both = ws(rng, applied[0], provider) if applied else None
+    if both is None:
+        pytest.skip("change not applicable to this conversation")
+    v = classify(prev, _snap(both, provider, 20_400, 0, engine=engine))
+    # The one exception: a change of key order or of a schema set's order (canonically the same) in the
+    # very block whose whitespace changed. The unspaced hash is over the canonical form, which already
+    # ignores those, so that block still differs only in whitespace: the detail stands.
+    grown = FP.fingerprint_blocks(extract_blocks(_append_turn(body), provider))
+    now = FP.fingerprint_blocks(extract_blocks(both, provider))
+    changed = [i for i, (a, b) in enumerate(zip(grown, now)) if a.raw != b.raw]
+    one_block = len(grown) == len(now) and len(changed) == 1
+    expected = "whitespace_only" if real in (m_reorder_keys, m_required_order) and one_block else None
+    assert v.detail == expected, (seed, ws.__name__, real.__name__, v)

@@ -18,8 +18,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .classifier import RequestSnapshot, classify, first_divergence
+from .details import body_facts, last_block_marked, marked_tokens, shared_breakpoint
 from .fingerprint import BlockFingerprint, Fingerprinter
-from .pricing import breakdown, cache_reported
+from .pricing import breakdown, cache_reported, write_reported
 from .records import PARAM_KEYS as _PARAM_KEYS, param_fingerprint
 from .proxy import (cache_ttl_seconds, completion_tokens_of, extract_blocks, has_cache_breakpoint,
                     normalize_usage)
@@ -53,6 +54,7 @@ class Explanation:
     cached_tokens: int | None = None
     secondary: list[str] = field(default_factory=list)
     diff: str | None = None  # --diff: the first differing block, before and after, from the files given
+    detail: str | None = None  # the classifier's detail (whitespace_only), when the blocks show one
 
     def to_dict(self) -> dict:
         return dict(self.__dict__)
@@ -112,12 +114,14 @@ def _snapshot(turn: Turn, provider: str, fp: Fingerprinter) -> RequestSnapshot:
     if turn.usage is not None:
         prompt, cached = normalize_usage(provider, turn.usage)
         parts = breakdown(provider, turn.usage)
-        written = parts.cache_write_5m + parts.cache_write_1h + parts.cache_write
+        written = parts.writes
         min_prefix = None
     else:
         # Offline: pretend the shared prefix was fully served, so only a
         # divergence in the request itself can explain a miss.
         prompt, cached, min_prefix = 1, 1, 0
+    facts = body_facts(provider, turn.body)
+    marked = marked_tokens(facts, blocks, prompt) if turn.usage is not None else None
     return RequestSnapshot(model=str(turn.body.get("model", "unknown")), provider=provider,
                            blocks=blocks, prompt_tokens=prompt, cached_tokens=cached, cache_written=written,
                            gap_seconds=turn.gap_seconds, compaction_event=turn.compaction_event,
@@ -126,7 +130,10 @@ def _snapshot(turn: Turn, provider: str, fp: Fingerprinter) -> RequestSnapshot:
                            has_breakpoint=has_cache_breakpoint(turn.body),
                            ttl_seconds=cache_ttl_seconds(provider, turn.body),
                            min_prefix_tokens=min_prefix, usage_known=turn.usage is not None,
-                           cache_reported=cache_reported(provider, turn.usage) if turn.usage else True)
+                           cache_reported=cache_reported(provider, turn.usage) if turn.usage else True,
+                           write_reported=write_reported(provider, turn.usage) if turn.usage else False,
+                           last_block_marked=last_block_marked(facts),
+                           marked_tokens=marked)
 
 
 def explain_pair(prev: Turn | None, curr: Turn, provider: str | None = None,
@@ -135,6 +142,8 @@ def explain_pair(prev: Turn | None, curr: Turn, provider: str | None = None,
     fp = fingerprinter or Fingerprinter()
     curr_snap = _snapshot(curr, provider, fp)
     prev_snap = _snapshot(prev, provider, fp) if prev is not None else None
+    if prev is not None:  # where the two requests put their markers, as the collector knows it
+        curr_snap.shared_breakpoint = shared_breakpoint(body_facts(provider, prev.body), body_facts(provider, curr.body))
     result = classify(prev_snap, curr_snap)
     div = first_divergence(prev_snap.blocks, curr_snap.blocks, engine=curr_snap.engine) if prev_snap else None
     if div and result.cause.value == "tool_reserialize" and div["kind"] == "content changed":
@@ -146,7 +155,15 @@ def explain_pair(prev: Turn | None, curr: Turn, provider: str | None = None,
                        divergence=div, provider=provider, offline=curr.usage is None,
                        prompt_tokens=curr_snap.prompt_tokens if curr.usage is not None else None,
                        cached_tokens=curr_snap.cached_tokens if curr.usage is not None else None,
-                       secondary=[c.value for c in result.secondary], diff=text)
+                       secondary=[c.value for c in result.secondary], diff=text, detail=result.detail)
+
+
+# What makes a JSON object a request this module can read: a field the block extractor takes a
+# prompt from, on Anthropic's Messages API, OpenAI's Chat Completions and the Responses API. A
+# body with only a system prompt and tools is one. A Gemini `contents` body or a legacy completions
+# `prompt` body is not read: its prompt would be left out and two different requests would compare
+# as unchanged.
+_PROMPT_KEYS = ("messages", "input", "instructions", "system", "tools")
 
 
 def _turn_from_record(rec: dict) -> Turn:
@@ -154,6 +171,17 @@ def _turn_from_record(rec: dict) -> Turn:
     if not isinstance(rec, dict):
         raise ValueError("each record must be a JSON object")
     body = rec.get("request") or rec.get("body")
+    sent = body if body is not None else rec
+    readable = isinstance(sent, dict) and any(k in sent for k in _PROMPT_KEYS)
+    # ... and not one whose prompt is in a field that is not read, even beside one that is (a Gemini
+    # body with tools, a completions-style prompt with a system field).
+    # (A Responses request can carry a `prompt` template, an object, beside its `input` or `instructions`.)
+    unread = isinstance(sent, dict) and ("contents" in sent or ("prompt" in sent and not (
+        "messages" in sent or "input" in sent or ("instructions" in sent and isinstance(sent["prompt"], dict)))))
+    if not readable or unread:
+        raise ValueError('not a request Prefixwise can read: expected the body of an Anthropic Messages, OpenAI Chat '
+                         'Completions or Responses request (an object with "messages", "input", "instructions", '
+                         '"system" or "tools"), or {"request": <body>, "usage": ...}')
     if body is None:
         return Turn(body=rec, session_id=str(rec.get("session_id") or "default"))
     usage = rec.get("usage") or (rec.get("response") or {}).get("usage")
@@ -172,9 +200,19 @@ def load_turns(path: str | Path) -> list[Turn]:
     try:
         data = json.loads(stripped)
     except ValueError:
-        data = [json.loads(line) for line in text.splitlines() if line.strip()]
+        try:
+            data = [json.loads(line) for line in text.splitlines() if line.strip()]
+        except ValueError as exc:
+            raise ValueError(f"{path} is not JSON or JSON Lines ({exc})") from None
     records = data if isinstance(data, list) else [data]
-    return [_turn_from_record(r) for r in records]
+    turns = []
+    for i, r in enumerate(records, 1):
+        try:
+            turns.append(_turn_from_record(r))
+        except ValueError as exc:
+            where = f"{path}, record {i}" if len(records) > 1 else str(path)
+            raise ValueError(f"{where}: {exc}") from None
+    return turns
 
 
 def explain_session(turns: list[Turn], provider: str | None = None, diff: bool = False) -> list[Explanation]:
