@@ -19,18 +19,21 @@ Each item below is a proposal. When work starts on one, it gets its own issue an
 | Measure | Value | Source |
 |---|---|---|
 | One edge process | **about 100 requests/s**, flat from 1 to 128 clients; latency grows with load (p50 6.6 ms → 977 ms, p99 → 4.1 s at 128) | benchmark, 2026-11-14, 4 CPUs |
-| Edge cost per request | **8.1 ms** on a 110–509 KB agent request (20 tools, a 5k-token system prompt, 10–70 turns) | profiled on `main`, 2026-12-10 |
-| Where that goes | **JSON encoding 41%**, SHA-256 8%, masking regexes under 1% | the same profile |
-| Repeated work | 367 `json.dumps` calls per request for about 101 blocks, about 3.6 per block; the fingerprinting pass runs twice; every turn re-encodes the whole conversation | the same profile |
+| Edge cost per request | **5.4 ms** on the benchmark's agent sessions (81–167 KB) | `benchmarks/bench.py --only profile`, 2026-12-10 (branch `bench-scale-parts`) |
+| Where that goes | **JSON encoding 30%, masking volatile values 29%**, SHA-256 5% | the same run |
+| Repeated work | about 3.5 JSON encodings per block per request; the fingerprinting pass runs twice; every turn re-encodes the whole conversation | the same run |
+| Masking, at scale | done once per distinct block, cached for 32,768 blocks (`MASK_CACHE_ENTRIES`): it costs what is new, a session's own system prompt and each new message. With more distinct blocks in play than that (1,000 conversations of 50 messages is about 50,000), the cache is outgrown and blocks are masked again | `fingerprint.py` |
 | One collector | 5,800–11,600 records/s (about 30 edges) | hyperscale.md |
 | Memory per conversation | about 17 KB at the 10,000-session cap | benchmark |
 | Ledger growth | about 547 bytes per request (10 M requests a day ≈ 5.5 GB a day); `report` on 33,000 rows takes 0.88 s | benchmark |
 
-One process uses about one core (Python's GIL), and an edge's work is CPU work. So an edge process tops out at about 1,000 ms ÷ 8–10 ms ≈ 100 requests a second, and adding clients only makes them queue.
+One process uses about one core (Python's GIL), and an edge's work is CPU work. So an edge process tops out at about 1,000 ms ÷ 5–10 ms ≈ 100–200 requests a second, depending on the requests, and adding clients only makes them queue.
+
+A first profile with hand-made requests (every message the same text) put JSON encoding at 41% and masking under 1%: the repeated text hit the masking cache every time. The benchmark's sessions, with their own text, are the better guide.
 
 ## Proposals: many requests
 
-1. **Encode each block once per request, and reuse unchanged blocks across turns** (small–medium). Encode a block's canonical bytes once and share them between the fingerprint, the request facts (`details.body_facts`) and the conversation's identity. Keep the previous turn's block hashes per conversation, so a turn encodes only its new messages. This targets the 41% directly; the gain has to be measured (below).
+1. **Encode each block once per request, reuse unchanged blocks across turns, and keep masking cached at scale** (small–medium). Encode a block's canonical bytes once and share them between the fingerprint, the request facts (`details.body_facts`) and the conversation's identity. Keep the previous turn's block hashes per conversation, so a turn encodes and masks only its new messages, whatever the size of the shared masking cache. That targets the 30% spent encoding and the 29% masking; `--only profile` measures the gain.
 2. **Keep the agent's latency safe under overload** (medium). Today an overloaded edge only gets slower. Past a bound on requests in flight, forward without analysing and count what was skipped. For very high volume, an option to analyse a fixed share of *conversations* (by session hash) keeps whole conversations, so turn comparisons stay valid.
 3. **Reuse connections to the provider** (medium). Every upstream call goes through `urlopen`, so it opens a new TCP and TLS connection. A keep-alive pool per upstream host (`http.client`, standard library) saves a handshake per call and avoids running out of local ports at high rates. The benchmark used plain HTTP on localhost, so it never measured this.
 4. **Bound the threads** (medium; an asynchronous stream relay later, large). The server holds one thread per connection, and a streamed answer holds it for minutes (`PREFIXWISE_CLIENT_TIMEOUT` 120 s, upstream 600 s). A bounded pool that answers `503` when full, then possibly an asynchronous relay for streams.
