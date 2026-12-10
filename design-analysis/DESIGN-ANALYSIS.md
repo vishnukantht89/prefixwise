@@ -2,6 +2,7 @@
 
 Upstream `main` at `7ba0380` (0.14.0 plus #303–#305), measured 2026-12-09 with Python's `ast` module.
 Diagram: [prefixwise-design.png](prefixwise-design.png) (vector: [prefixwise-design.svg](prefixwise-design.svg)).
+For large request volumes and many conversations, see [SCALING.md](SCALING.md).
 
 | | |
 |---|---|
