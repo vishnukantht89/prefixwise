@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+**Fixed:**
+
+- **A compaction turn that was not judged** (#391): when the Rust edge sheds or drops the compaction turn under load, the next turn is compared with the one before it, so its prompt holds the rewrite. That next turn is now the compaction. It was a `history_edit`, counted as waste: always after a shed turn whose request the edge had been told of (`Edge::sent`, the tower layer), and after a dropped one when it came more than 10 minutes later. A shed or dropped turn's request also stops counting as in flight for other requests with its prefix. In the Python proxy, a failed request whose row could not be built is let go of too.
+
 ## 0.20.1: 2027-01-01
 
 - Streamed gateway logs that report time to first token in milliseconds (`ttft_ms`) but no end time or duration now retain the logged value instead of 0 ms. Rows already imported as 0 ms are not corrected. To recover the original values, import those logs again into a new ledger. Thanks to [cloris-lin](https://github.com/cloris-lin) for [#485](https://github.com/tejachavali/prefixwise/pull/485).
