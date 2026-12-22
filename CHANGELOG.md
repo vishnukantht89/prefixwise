@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+**Fixed:**
+
+- **`prefixwise prices` shows OpenAI's 12-hour cache write rate** (#216). The table had a `write 1h` column (Anthropic's 1-hour write) but none for the 12-hour write OpenAI's rows price by (`cache_write_12h`), so the rate behind a 12-hour write was only in `--json`. A `write 12h` column now follows `write 1h`, with a note that a row without one prices those writes at its cache write rate. `--json` is unchanged.
+
 ## 0.20.1: 2027-01-01
 
 - Streamed gateway logs that report time to first token in milliseconds (`ttft_ms`) but no end time or duration now retain the logged value instead of 0 ms. Rows already imported as 0 ms are not corrected. To recover the original values, import those logs again into a new ledger. Thanks to [cloris-lin](https://github.com/cloris-lin) for [#485](https://github.com/tejachavali/prefixwise/pull/485).
