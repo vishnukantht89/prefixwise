@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+**Fixed:**
+
+- **Docs: what a secondary cause is** (#411). DESIGN.md and the classifier's docstring said every divergence after the first is recorded as secondary. It is not: the first change in prefix order names the miss and a later one is not checked, so a request with its tools reordered and its system prompt's time changed is `tool_reserialize` with no `volatile_system` beside it. Secondary causes hold a change that cost nothing and three notes, as ALGORITHM.md already says. The text now says so, and a test pins it; no verdict or count changes.
+
 ## 0.20.1: 2027-01-01
 
 - Streamed gateway logs that report time to first token in milliseconds (`ttft_ms`) but no end time or duration now retain the logged value instead of 0 ms. Rows already imported as 0 ms are not corrected. To recover the original values, import those logs again into a new ledger. Thanks to [cloris-lin](https://github.com/cloris-lin) for [#485](https://github.com/tejachavali/prefixwise/pull/485).
