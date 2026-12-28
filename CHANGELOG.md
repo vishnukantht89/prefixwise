@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+**New:**
+
+- **A cache-friendliness score in `prefixwise check`** (#382): per request, its avoidable tokens over its prompt tokens; for the run, the two sums divided. Lower is better; Prefixwise only computes it, for a CI threshold of your own or, negated, a reward term. The text output is unchanged; `check --json` adds `score` (`avoidable_share`, `hit_rate`, `unexplained_share` and the counts they come from, `not_counted_tokens`, `mock`) and `request_scores` (one entry per judged request). Not gated: the exit code is as before. Avoidable tokens are the ledger's (waste only), and `evicted`, `routing_miss` and `ttl_expired` never count, whatever a row says (`check.NOT_COUNTED`); a miss nothing explains is shown apart as `unexplained_share`. Under the mock every request is the same size, so there the score is the share of requests that missed avoidably.
+
 ## 0.20.1: 2027-01-01
 
 - Streamed gateway logs that report time to first token in milliseconds (`ttft_ms`) but no end time or duration now retain the logged value instead of 0 ms. Rows already imported as 0 ms are not corrected. To recover the original values, import those logs again into a new ledger. Thanks to [cloris-lin](https://github.com/cloris-lin) for [#485](https://github.com/tejachavali/prefixwise/pull/485).
