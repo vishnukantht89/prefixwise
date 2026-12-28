@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+**New:**
+
+- **History edits too close together** (#429). When an agent clears or shortens old tool results so often that the next edit rebuilds the cache before the last one has paid back, `prefixwise report` now says so for each session, with the count and what those rebuilds cost and did not get back, and advises batching the edits. `report --json` lists them under `edit_batching`, and each `history_edits` entry gains `ended_by` (what closed its account: the next edit, an expiry, or not yet). The break-even it builds on (`break_even_turns`, priced at the write rate, from block sizes and labelled an estimate) was already there. Verdicts, causes and avoidable tokens are unchanged.
+
 ## 0.20.1: 2027-01-01
 
 - Streamed gateway logs that report time to first token in milliseconds (`ttft_ms`) but no end time or duration now retain the logged value instead of 0 ms. Rows already imported as 0 ms are not corrected. To recover the original values, import those logs again into a new ledger. Thanks to [cloris-lin](https://github.com/cloris-lin) for [#485](https://github.com/tejachavali/prefixwise/pull/485).
