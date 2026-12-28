@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+**Before you upgrade:**
+
+- **Verdicts that change:** with Anthropic's Resumable Messages (#428), the turn after a resumed one, and a second resuming request of the same turn, are judged as turns whose prompt was kept. They read `history_edit` (legit 0) whenever the cache did not serve everything. **Records on the wire:** a request that sends a resumption token carries `paused:` in its last message block's `volatile` list, a request that enables resumption carries `cuts:` and up to 8 digests on its newest assistant message's block, and one that sends its token with `resumption` before `messages` carries `resumption-first:` on its first block. A 0.19.0 collector accepts and ignores all three, so no upgrade order is needed: it gives the old verdict until it is upgraded. The Rust edge crate does not send them yet.
+
+**New:**
+
+- **Resumable Messages are understood** (#428). Anthropic's beta (`resumption-2026-10-08`) lets one assistant turn span several requests: each resuming request sends the turn's complete blocks back in one assistant message with a token, and the next user turn sends that message whole. Prefixwise compared whole messages, so the grown message read as rewritten, a false `history_edit`. It is now judged as growth when the previous request sent a token, from digests of the message cut at its last blocks (hashes only; the token is never kept). A resuming request that missed because the cache expired during a long response already read `ttl_expired`, since a cache's age counts from when the paused request was sent; that is now tested. New detail `resumption_before_messages`: on Claude on Google Cloud (Google managed), a resuming request that read nothing with `resumption` before `messages` in its body, which Anthropic's docs say can miss the cache there. Built from the docs (read 2026-12-28), not run against the live API. Not covered: the Rust edge, a response that added more than 8 blocks, and a next turn sent without `resumption`.
+
 ## 0.20.1: 2027-01-01
 
 - Streamed gateway logs that report time to first token in milliseconds (`ttft_ms`) but no end time or duration now retain the logged value instead of 0 ms. Rows already imported as 0 ms are not corrected. To recover the original values, import those logs again into a new ledger. Thanks to [cloris-lin](https://github.com/cloris-lin) for [#485](https://github.com/tejachavali/prefixwise/pull/485).
