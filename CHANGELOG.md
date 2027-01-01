@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+**New:**
+
+- **Diagnose over HTTP** (#465). `GET /api/v1/apps/{app}/diagnose` gives a registered export's diagnosis, and `POST /api/v1/diagnose` with `{"trace": "<export>"}` the diagnosis of a trace sent in the request: the same report as `prefixwise diagnose --json` (`app` is `"file"` for a sent trace). Python: `Client.diagnose(app)` and `Client.diagnose_trace(text)`. The registered form follows `observe`'s rules (a registry enabled with `serve --registry`, an unbound `read` or `admin` key, no query parameters). A sent trace is read in memory within the offline reader's limits (8 MiB, 413 over it) and never kept; only `trace` is accepted, never a path or an option, and a trace that cannot be read is a 422 whose message repeats nothing of it. Tool names are never shown. Both are in the OpenAPI file, which now shares the workload, execution, latency and observations schemas between the two reports.
+
 ## 0.20.1: 2027-01-01
 
 - Streamed gateway logs that report time to first token in milliseconds (`ttft_ms`) but no end time or duration now retain the logged value instead of 0 ms. Rows already imported as 0 ms are not corrected. To recover the original values, import those logs again into a new ledger. Thanks to [cloris-lin](https://github.com/cloris-lin) for [#485](https://github.com/tejachavali/prefixwise/pull/485).
